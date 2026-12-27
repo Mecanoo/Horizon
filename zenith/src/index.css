@@ -216,12 +216,15 @@ body,
 }
 
 .animate-eq-1 {
+  will-change: transform;
   animation: eq-bar 0.72s ease-in-out infinite;
 }
 .animate-eq-2 {
+  will-change: transform;
   animation: eq-bar 0.52s ease-in-out 0.15s infinite;
 }
 .animate-eq-3 {
+  will-change: transform;
   animation: eq-bar 0.64s ease-in-out 0.3s infinite;
 }
 
@@ -274,9 +277,6 @@ body,
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-eq-1,
-  .animate-eq-2,
-  .animate-eq-3,
   .agy-shimmer-text,
   .agy-voice-1,
   .agy-voice-2,
