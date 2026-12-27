@@ -1,0 +1,47 @@
+name: Release Horizon Native (Beta)
+
+on:
+  push:
+    tags:
+      - 'v*-beta*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-native:
+    name: Build & Release horizon.exe (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build release binary (horizon.exe)
+        run: cargo build --release -p horizon-native
+
+      - name: Generate SHA256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "target\release\horizon.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  horizon.exe" | Out-File -FilePath "horizon-win64.sha256" -Encoding ascii
+          Get-Content "horizon-win64.sha256"
+
+      - name: Publish GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            target/release/horizon.exe
+            horizon-win64.sha256
