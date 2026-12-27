@@ -216,7 +216,7 @@ fn run_windows_app() -> Result<(), String> {
             .clone();
 
         while let Ok(HotkeyEvent::ToggleLauncher) = hk_rx.try_recv() {
-            let opened = harbor_view.toggle_launcher(&snap);
+            let opened = harbor_view.toggle_launcher(&snap, true);
             harbor_win.set_activatable(opened);
             if opened {
                 harbor_win.set_click_through(false);
@@ -232,13 +232,13 @@ fn run_windows_app() -> Result<(), String> {
                     if mouse_msg == WM_RBUTTONUP_ID {
                         tray.show_menu(taskbar::is_hidden());
                     } else if mouse_msg == WM_LBUTTONDBLCLK_ID {
-                        let opened = harbor_view.toggle_launcher(&snap);
+                        let opened = harbor_view.toggle_launcher(&snap, false);
                         harbor_win.set_activatable(opened);
                     }
                 }
                 WindowEvent::TrayCommand(cmd) => match cmd {
                     CMD_OPEN_LAUNCHER => {
-                        let opened = harbor_view.toggle_launcher(&snap);
+                        let opened = harbor_view.toggle_launcher(&snap, false);
                         harbor_win.set_activatable(opened);
                     }
                     CMD_TOGGLE_ZENITH => {
@@ -300,6 +300,7 @@ fn run_windows_app() -> Result<(), String> {
                 ev if hwnd == z_hwnd_val => match ev {
                     WindowEvent::MouseMove(p) => zenith_view.handle_move(p),
                     WindowEvent::MouseLeave => zenith_view.handle_leave(),
+                    WindowEvent::MouseUp(_) => zenith_view.handle_up(),
                     WindowEvent::MouseDown(p) => {
                         if let Some(act) = zenith_view.handle_click(p) {
                             match act {
@@ -337,7 +338,7 @@ fn run_windows_app() -> Result<(), String> {
                         if let Some(act) = harbor_view.handle_down(p) {
                             match act {
                                 HarborAction::ToggleLauncher => {
-                                    let opened = harbor_view.toggle_launcher(&snap);
+                                    let opened = harbor_view.toggle_launcher(&snap, false);
                                     harbor_win.set_activatable(opened);
                                 }
                                 HarborAction::ToggleAudio => {

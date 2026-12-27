@@ -6,26 +6,54 @@ pub struct SpringConfig {
 }
 
 impl SpringConfig {
+    pub const fn apple_quiet() -> Self {
+        Self {
+            stiffness: 380.0,
+            damping: 36.0,
+            mass: 1.0,
+        }
+    }
+
+    pub const fn apple_exit() -> Self {
+        Self {
+            stiffness: 520.0,
+            damping: 42.0,
+            mass: 0.9,
+        }
+    }
+
+    pub const fn dock_mag() -> Self {
+        Self {
+            stiffness: 420.0,
+            damping: 32.0,
+            mass: 0.9,
+        }
+    }
+
+    pub const fn press() -> Self {
+        Self {
+            stiffness: 700.0,
+            damping: 40.0,
+            mass: 0.8,
+        }
+    }
+
     pub const fn suave() -> Self {
         Self {
-            stiffness: 240.0,
-            damping: 28.0,
+            stiffness: 260.0,
+            damping: 32.0,
             mass: 1.0,
         }
     }
 
     pub const fn gelatina() -> Self {
-        Self {
-            stiffness: 340.0,
-            damping: 24.0,
-            mass: 1.0,
-        }
+        Self::apple_quiet()
     }
 
     pub const fn extremo() -> Self {
         Self {
             stiffness: 420.0,
-            damping: 20.0,
+            damping: 28.0,
             mass: 0.95,
         }
     }
@@ -33,7 +61,7 @@ impl SpringConfig {
     pub const fn snappy() -> Self {
         Self {
             stiffness: 520.0,
-            damping: 36.0,
+            damping: 39.0,
             mass: 0.85,
         }
     }
@@ -43,7 +71,7 @@ impl SpringConfig {
             "suave" => Self::suave(),
             "extremo" => Self::extremo(),
             "snappy" => Self::snappy(),
-            _ => Self::gelatina(),
+            _ => Self::apple_quiet(),
         }
     }
 }
@@ -80,8 +108,12 @@ impl Spring {
         self.velocity = 0.0;
     }
 
+    pub fn is_settled_eps(&self, eps: f32) -> bool {
+        (self.target - self.value).abs() < eps && self.velocity.abs() < eps * 2.5
+    }
+
     pub fn is_settled(&self) -> bool {
-        (self.target - self.value).abs() < 0.05 && self.velocity.abs() < 0.05
+        self.is_settled_eps(0.004)
     }
 
     /// Advances the damped harmonic oscillator using fixed sub-steps for stability at any FPS.
@@ -119,13 +151,27 @@ mod tests {
 
     #[test]
     fn spring_converges_cleanly() {
-        let mut s = Spring::new(0.0, SpringConfig::gelatina());
+        let mut s = Spring::new(0.0, SpringConfig::apple_quiet());
         s.set_target(100.0);
         for _ in 0..240 {
             s.step(1.0 / 120.0);
         }
         assert!(s.is_settled());
-        assert!((s.value - 100.0).abs() < 0.1);
+        assert!((s.value - 100.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn normalized_spring_does_not_snap_early() {
+        let mut s = Spring::new(0.0, SpringConfig::apple_quiet());
+        s.set_target(1.0);
+        // After a single short step it must still be smoothly moving, not snapped
+        s.step(1.0 / 120.0);
+        assert!(!s.is_settled_eps(0.002));
+        for _ in 0..180 {
+            s.step(1.0 / 120.0);
+        }
+        assert!(s.is_settled_eps(0.002));
+        assert!((s.value - 1.0).abs() < 0.002);
     }
 
     #[test]

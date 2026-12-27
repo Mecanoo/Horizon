@@ -7,14 +7,16 @@ use std::os::windows::ffi::OsStrExt;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
-    D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
-    D2D1_ROUNDED_RECT, D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device,
-    ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES, D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -70,6 +72,24 @@ fn to_d2d_rect(r: Rect) -> D2D_RECT_F {
     }
 }
 
+/// Generates a subtle 64x64 monochrome optical grain tile (deterministic PRNG, zero deps).
+fn build_grain_bitmap_pixels() -> Vec<u8> {
+    const SZ: usize = 64 * 64;
+    let mut px = vec![0u8; SZ * 4];
+    let mut state: u32 = 0x9E37_79B9;
+    for chunk in px.as_chunks_mut::<4>().0 {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let luma = ((state >> 24) & 0xFF) as u8;
+        let alpha = 28u8; // premultiplied subtle frosted grain
+        let premul = ((luma as u32 * alpha as u32 + 127) / 255) as u8;
+        chunk[0] = premul;
+        chunk[1] = premul;
+        chunk[2] = premul;
+        chunk[3] = alpha;
+    }
+    px
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -93,11 +113,14 @@ pub struct GpuSurface {
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
     _dcomp_visual: IDCompositionVisual,
-    _d2d_factory: ID2D1Factory1,
+    d2d_factory_base: ID2D1Factory,
     _d2d_device: ID2D1Device,
     dc: ID2D1DeviceContext,
+    rt: ID2D1RenderTarget,
     dwrite: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
+    round_stroke: Option<ID2D1StrokeStyle>,
+    grain_bitmap: Option<ID2D1Bitmap1>,
     bitmap_cache: HashMap<String, ID2D1Bitmap1>,
     format_cache: HashMap<(u8, u32, u8), IDWriteTextFormat>,
     width_px: u32,
@@ -176,6 +199,8 @@ impl GpuSurface {
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
                     .map_err(|e| format!("D2D1CreateFactory failed: {}", e))?;
+            let d2d_factory_base: ID2D1Factory =
+                d2d_factory.cast().map_err(|e| e.to_string())?;
             let d2d_device = d2d_factory
                 .CreateDevice(&dxgi_device)
                 .map_err(|e| format!("D2D CreateDevice failed: {}", e))?;
@@ -209,17 +234,54 @@ impl GpuSurface {
                 .CreateSolidColorBrush(&to_d2d_color(Color::WHITE), None)
                 .map_err(|e| e.to_string())?;
 
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 2.0,
+                ..Default::default()
+            };
+            let round_stroke = d2d_factory_base
+                .CreateStrokeStyle(&stroke_props, None)
+                .ok();
+
+            let grain_px = build_grain_bitmap_pixels();
+            let grain_props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let grain_bitmap = dc
+                .CreateBitmap(
+                    D2D_SIZE_U {
+                        width: 64,
+                        height: 64,
+                    },
+                    Some(grain_px.as_ptr() as *const _),
+                    64 * 4,
+                    &grain_props,
+                )
+                .ok();
+
             let mut surface = Self {
                 _d3d_device: d3d_device,
                 swap_chain,
                 dcomp_device,
                 _dcomp_target: dcomp_target,
                 _dcomp_visual: dcomp_visual,
-                _d2d_factory: d2d_factory,
+                d2d_factory_base,
                 _d2d_device: d2d_device,
                 dc,
+                rt,
                 dwrite,
                 brush,
+                round_stroke,
+                grain_bitmap,
                 bitmap_cache: HashMap::new(),
                 format_cache: HashMap::new(),
                 width_px: w,
@@ -304,6 +366,19 @@ impl GpuSurface {
         Ok(())
     }
 
+    pub fn push_clip(&self, rect: Rect) {
+        unsafe {
+            self.rt
+                .PushAxisAlignedClip(&to_d2d_rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+    }
+
+    pub fn pop_clip(&self) {
+        unsafe {
+            self.rt.PopAxisAlignedClip();
+        }
+    }
+
     pub fn fill_rounded_rect(&self, rect: Rect, radius: f32, color: Color) {
         unsafe {
             self.brush.SetColor(&to_d2d_color(color));
@@ -329,6 +404,25 @@ impl GpuSurface {
         }
     }
 
+    pub fn stroke_rounded_rect_round(
+        &self,
+        rect: Rect,
+        radius: f32,
+        color: Color,
+        stroke_width: f32,
+    ) {
+        unsafe {
+            self.brush.SetColor(&to_d2d_color(color));
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(rect),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            self.dc
+                .DrawRoundedRectangle(&rr, &self.brush, stroke_width, self.round_stroke.as_ref());
+        }
+    }
+
     pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: Color) {
         unsafe {
             self.brush.SetColor(&to_d2d_color(color));
@@ -340,6 +434,45 @@ impl GpuSurface {
                 },
                 &self.brush,
             );
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, color: Color, stroke_width: f32) {
+        unsafe {
+            self.brush.SetColor(&to_d2d_color(color));
+            self.dc.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F { x: cx, y: cy },
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.brush,
+                stroke_width,
+                self.round_stroke.as_ref(),
+            );
+        }
+    }
+
+    pub fn fill_triangle(&self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: Color) {
+        unsafe {
+            let Ok(geom) = self.d2d_factory_base.CreatePathGeometry() else {
+                return;
+            };
+            let Ok(sink) = geom.Open() else {
+                return;
+            };
+            sink.BeginFigure(
+                D2D_POINT_2F { x: p0.0, y: p0.1 },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
+            sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_err() {
+                return;
+            }
+            self.brush.SetColor(&to_d2d_color(color));
+            self.dc.FillGeometry(&geom, &self.brush, None);
         }
     }
 
@@ -361,11 +494,9 @@ impl GpuSurface {
             },
         ];
         unsafe {
-            let Ok(rt) = self.dc.cast::<ID2D1RenderTarget>() else {
-                return;
-            };
             let Ok(coll) =
-                rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+                self.rt
+                    .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
             else {
                 return;
             };
@@ -379,7 +510,7 @@ impl GpuSurface {
                     y: rect.bottom(),
                 },
             };
-            let Ok(grad) = rt.CreateLinearGradientBrush(&props, None, &coll) else {
+            let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, &coll) else {
                 return;
             };
             let rr = D2D1_ROUNDED_RECT {
@@ -404,8 +535,30 @@ impl GpuSurface {
         }
     }
 
-    /// Draws an Achromatic Optical Liquid Glass vessel with layered shadow, dark obsidian
-    /// body, vertical specular sheen, optional accent tint, crisp glass rim, and top highlight.
+    pub fn draw_line_round(&self, x1: f32, y1: f32, x2: f32, y2: f32, color: Color, width: f32) {
+        unsafe {
+            self.brush.SetColor(&to_d2d_color(color));
+            self.dc.DrawLine(
+                D2D_POINT_2F { x: x1, y: y1 },
+                D2D_POINT_2F { x: x2, y: y2 },
+                &self.brush,
+                width,
+                self.round_stroke.as_ref(),
+            );
+        }
+    }
+
+    pub fn draw_hairline_h(&self, x1: f32, x2: f32, y: f32) {
+        self.draw_line(x1, y, x2, y, Color::HAIRLINE, 1.0);
+    }
+
+    pub fn draw_hairline_v(&self, x: f32, y1: f32, y2: f32) {
+        self.draw_line(x, y1, x, y2, Color::HAIRLINE, 1.0);
+    }
+
+    /// Quiet Apple HIG + MUJI frosted glass surface: layered neutral shadow, graphite base,
+    /// subtle specular top sheen, optional whisper-quiet accent, procedural 2% optical grain,
+    /// crisp 1px glass rim, and top reflection hairline.
     pub fn draw_glass_panel(
         &self,
         rect: Rect,
@@ -414,45 +567,76 @@ impl GpuSurface {
         accent_rgb: [f32; 3],
         accent_strength: f32,
     ) {
-        let op = opacity.clamp(0.45, 0.96);
+        let op = opacity.clamp(0.72, 0.94);
 
-        // Soft multi-layer ambient shadow
+        // Clean 3-layer ambient shadow (depth without mud or glow)
         self.fill_rounded_rect(
-            Rect::new(rect.x - 1.0, rect.y + 4.0, rect.w + 2.0, rect.h + 2.0),
-            radius + 2.0,
-            Color::rgba(0.0, 0.0, 0.0, 0.24),
+            Rect::new(rect.x, rect.y + 2.0, rect.w, rect.h + 1.0),
+            radius + 0.5,
+            Color::rgba(0.0, 0.0, 0.0, 0.22),
         );
         self.fill_rounded_rect(
-            Rect::new(rect.x - 3.0, rect.y + 8.0, rect.w + 6.0, rect.h + 5.0),
-            radius + 5.0,
+            Rect::new(rect.x - 1.5, rect.y + 6.0, rect.w + 3.0, rect.h + 2.0),
+            radius + 2.5,
             Color::rgba(0.0, 0.0, 0.0, 0.14),
         );
+        self.fill_rounded_rect(
+            Rect::new(rect.x - 3.5, rect.y + 11.0, rect.w + 7.0, rect.h + 4.0),
+            radius + 5.0,
+            Color::rgba(0.0, 0.0, 0.0, 0.08),
+        );
 
-        // Dark obsidian translucent base
-        self.fill_rounded_rect(rect, radius, Color::OBSIDIAN.with_alpha(op));
+        // Neutral graphite base
+        self.fill_rounded_rect(rect, radius, Color::GLASS_BASE.with_alpha(op));
 
-        // Optical specular top sheen
+        // Subtle vertical specular gradient
         self.fill_linear_gradient_v(
             rect,
             radius,
-            Color::rgba(1.0, 1.0, 1.0, 0.095),
-            Color::rgba(1.0, 1.0, 1.0, 0.01),
+            Color::rgba(1.0, 1.0, 1.0, 0.065),
+            Color::rgba(1.0, 1.0, 1.0, 0.005),
         );
 
-        // Optional subtle Windows accent tint along top edge
-        if accent_strength > 0.005 {
+        // Whisper-quiet system accent wash (never neon)
+        let tint = accent_strength.clamp(0.0, 1.0) * 0.08;
+        if tint > 0.004 {
             self.fill_linear_gradient_v(
                 rect,
                 radius,
-                Color::from_rgb_f32(accent_rgb, accent_strength * 0.18),
+                Color::from_rgb_f32(accent_rgb, tint),
                 Color::TRANSPARENT,
             );
         }
 
-        // Crisp 1px glass rim
+        // Subtle procedural optical grain clipped safely inside panel
+        if let Some(ref grain) = self.grain_bitmap {
+            self.push_clip(rect.inset(1.0));
+            let mut gx = rect.x;
+            while gx < rect.right() {
+                let mut gy = rect.y;
+                while gy < rect.bottom() {
+                    let tile = Rect::new(gx, gy, 64.0, 64.0);
+                    unsafe {
+                        self.dc.DrawBitmap(
+                            grain,
+                            Some(&to_d2d_rect(tile)),
+                            0.22,
+                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                            None,
+                            None,
+                        );
+                    }
+                    gy += 64.0;
+                }
+                gx += 64.0;
+            }
+            self.pop_clip();
+        }
+
+        // Crisp 1px perimeter hairline rim
         self.stroke_rounded_rect(rect.inset(0.5), (radius - 0.5).max(0.0), Color::GLASS_RIM, 1.0);
 
-        // Top specular reflection hairline
+        // Delicate top edge specular catchlight
         let pad = radius.min(rect.w * 0.35);
         if rect.w > pad * 2.0 + 4.0 {
             self.draw_line(
@@ -466,19 +650,26 @@ impl GpuSurface {
         }
     }
 
-    pub fn draw_slider(&self, rect: Rect, fraction: f32, accent_rgb: [f32; 3], muted: bool) {
+    pub fn draw_slider(
+        &self,
+        rect: Rect,
+        fraction: f32,
+        accent_rgb: [f32; 3],
+        muted: bool,
+        active: bool,
+    ) {
         let frac = fraction.clamp(0.0, 1.0);
-        let track_h = 5.0;
+        let track_h = 4.0;
         let track_y = rect.center_y() - track_h * 0.5;
         let track = Rect::new(rect.x, track_y, rect.w, track_h);
-        self.fill_rounded_rect(track, track_h * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.14));
+        self.fill_rounded_rect(track, track_h * 0.5, Color::rgba(1.0, 1.0, 1.0, 0.13));
 
         let fill_w = (rect.w * frac).max(0.0);
         if fill_w > 1.0 {
             let fill_color = if muted {
-                Color::rgba(1.0, 1.0, 1.0, 0.30)
+                Color::rgba(1.0, 1.0, 1.0, 0.28)
             } else {
-                Color::from_rgb_f32(accent_rgb, 0.95)
+                Color::from_rgb_f32(accent_rgb, 0.94)
             };
             self.fill_rounded_rect(
                 Rect::new(rect.x, track_y, fill_w, track_h),
@@ -488,25 +679,31 @@ impl GpuSurface {
         }
 
         let thumb_x = rect.x + fill_w;
+        let thumb_r = if active { 6.5 } else { 5.0 };
         self.fill_circle(
             thumb_x,
-            rect.center_y(),
-            6.5,
-            Color::rgba(0.0, 0.0, 0.0, 0.35),
+            rect.center_y() + 1.0,
+            thumb_r + 1.0,
+            Color::rgba(0.0, 0.0, 0.0, 0.28),
         );
         self.fill_circle(
             thumb_x,
             rect.center_y(),
-            5.5,
+            thumb_r,
             if muted {
-                Color::rgba(0.75, 0.78, 0.84, 0.95)
+                Color::rgba(0.75, 0.76, 0.80, 0.92)
             } else {
-                Color::WHITE
+                Color::TEXT_PRIMARY
             },
         );
     }
 
-    fn get_text_format(&mut self, kind: FontKind, size: f32, align: TextAlign) -> Option<IDWriteTextFormat> {
+    fn get_text_format(
+        &mut self,
+        kind: FontKind,
+        size: f32,
+        align: TextAlign,
+    ) -> Option<IDWriteTextFormat> {
         let kind_key = match kind {
             FontKind::DisplayBold => 0,
             FontKind::DisplaySemiBold => 1,
@@ -632,9 +829,11 @@ impl GpuSurface {
         }
     }
 
-    /// Uploads a premultiplied BGRA bitmap directly into VRAM (cached by `key`) and draws it.
     pub fn draw_bgra_bitmap(&mut self, key: &str, bmp: &BgraBitmap, dest: Rect, opacity: f32) {
-        if bmp.width == 0 || bmp.height == 0 || bmp.pixels.len() < (bmp.width * bmp.height * 4) as usize {
+        if bmp.width == 0
+            || bmp.height == 0
+            || bmp.pixels.len() < (bmp.width * bmp.height * 4) as usize
+        {
             return;
         }
         if !self.bitmap_cache.contains_key(key) {
