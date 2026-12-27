@@ -46,6 +46,10 @@ interface Props {
   discordRpcUser: string | null
   discordRpcConnecting: boolean
   discordRpcError: string | null
+  discordSecretInput: string
+  onDiscordSecretInputChange: (value: string) => void
+  discordHasSavedSecret: boolean
+  onClearDiscordSecret: () => void
   onConnectDiscordRpc: () => void
   onDisconnectDiscordRpc: () => void
 }
@@ -147,6 +151,10 @@ export function SettingsOverlay({
   discordRpcUser,
   discordRpcConnecting,
   discordRpcError,
+  discordSecretInput,
+  onDiscordSecretInputChange,
+  discordHasSavedSecret,
+  onClearDiscordSecret,
   onConnectDiscordRpc,
   onDisconnectDiscordRpc,
 }: Props) {
@@ -928,9 +936,13 @@ export function SettingsOverlay({
                           />
                           <input
                             type="password"
-                            value={settings.discordClientSecret}
-                            onChange={(e) => onUpdate('discordClientSecret', e.target.value)}
-                            placeholder="Discord Client Secret"
+                            value={discordSecretInput}
+                            onChange={(e) => onDiscordSecretInputChange(e.target.value)}
+                            placeholder={
+                              discordHasSavedSecret
+                                ? 'Client Secret guardado cifrado (DPAPI) — escribe para cambiar'
+                                : 'Discord Client Secret'
+                            }
                             className="w-full rounded-xl border border-white/12 bg-black/35 px-2.5 py-1.5 font-mono-chip text-[11px] text-white placeholder-white/30 focus:border-white/35 focus:outline-none select-text"
                           />
 
@@ -950,28 +962,41 @@ export function SettingsOverlay({
                               </span>
                             </div>
 
-                            {discordRpcConnected ? (
-                              <button
-                                type="button"
-                                onClick={onDisconnectDiscordRpc}
-                                className="cursor-pointer rounded-xl border border-red-400/30 bg-red-500/15 px-3 py-1 text-[11px] font-medium text-red-200 transition hover:bg-red-500/25"
-                              >
-                                Desconectar
-                              </button>
-                            ) : (
-                              <button
-                                type="button"
-                                disabled={
-                                  discordRpcConnecting ||
-                                  !settings.discordClientId.trim() ||
-                                  !settings.discordClientSecret.trim()
-                                }
-                                onClick={onConnectDiscordRpc}
-                                className="cursor-pointer rounded-xl bg-white px-3 py-1 text-[11px] font-semibold text-[#0B0C10] transition hover:bg-white/90 disabled:opacity-35"
-                              >
-                                {discordRpcConnecting ? 'Autorizando...' : 'Conectar'}
-                              </button>
-                            )}
+                            <div className="flex items-center gap-1.5">
+                              {discordHasSavedSecret && !discordRpcConnected && (
+                                <button
+                                  type="button"
+                                  disabled={discordRpcConnecting}
+                                  onClick={onClearDiscordSecret}
+                                  className="cursor-pointer rounded-xl border border-white/15 bg-white/[0.06] px-2.5 py-1 text-[10.5px] font-medium text-white/70 transition hover:bg-white/[0.12] hover:text-white disabled:opacity-35"
+                                >
+                                  Borrar secreto
+                                </button>
+                              )}
+
+                              {discordRpcConnected ? (
+                                <button
+                                  type="button"
+                                  onClick={onDisconnectDiscordRpc}
+                                  className="cursor-pointer rounded-xl border border-red-400/30 bg-red-500/15 px-3 py-1 text-[11px] font-medium text-red-200 transition hover:bg-red-500/25"
+                                >
+                                  Desconectar
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={
+                                    discordRpcConnecting ||
+                                    !settings.discordClientId.trim() ||
+                                    (!discordSecretInput.trim() && !discordHasSavedSecret)
+                                  }
+                                  onClick={onConnectDiscordRpc}
+                                  className="cursor-pointer rounded-xl bg-white px-3 py-1 text-[11px] font-semibold text-[#0B0C10] transition hover:bg-white/90 disabled:opacity-35"
+                                >
+                                  {discordRpcConnecting ? 'Autorizando...' : 'Conectar'}
+                                </button>
+                              )}
+                            </div>
                           </div>
 
                           {discordRpcError && (

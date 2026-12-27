@@ -68,11 +68,13 @@ Installers are generated in:
 
 ---
 
-## Optional: Bind the Left `Win` Key to Harbor
+## Optional: Legacy `Win` Key Fallback (`Scancode Map`)
 
-Windows 11 reserves the `Win` key for `StartMenuExperienceHost`. Harbor includes two optional helper scripts in `harbor/scripts/`:
+Out of the box, Harbor intercepts the `Win` key natively via a low-level keyboard hook (`WH_KEYBOARD_LL`) **without touching the Windows registry**, keeping all native shortcuts intact (`Win+Shift+S`, `Win+D`, `Win+E`, `Win+L`, `Win+Tab`, etc.).
 
-- `activar-tecla-win.bat`: maps **Left Win → F23** via Windows' kernel `Scancode Map` registry key (requires Administrator privileges and a reboot), allowing Harbor to intercept `Win` cleanly without the Windows Start Menu ever appearing.
+Only if strict anti-keylogger software blocks user-mode hooks, Harbor includes two optional legacy fallback scripts in `harbor/scripts/`:
+
+- `activar-tecla-win.bat`: maps **Left Win → F23** via Windows' kernel `Scancode Map` registry key (requires Administrator privileges and a reboot). **Trade-off:** disables all `Left Win + <key>` system shortcuts. If you later run `install-horizon.ps1`, pass `-KeepScancodeMap` so the installer does not remove this mapping automatically.
 - `restaurar-tecla-win.bat`: deletes the `Scancode Map` entry and restores the original Windows `Win` key after a reboot.
 
 ---
