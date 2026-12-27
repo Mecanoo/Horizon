@@ -196,6 +196,7 @@ pub struct OverlayWindow {
     pub height_px: u32,
     pub dpi_scale: f32,
     click_through: bool,
+    activatable: bool,
 }
 
 impl OverlayWindow {
@@ -242,6 +243,7 @@ impl OverlayWindow {
                 height_px,
                 dpi_scale: scale,
                 click_through: true,
+                activatable: false,
             })
         }
     }
@@ -297,7 +299,11 @@ impl OverlayWindow {
         }
     }
 
-    pub fn set_activatable(&self, activatable: bool) {
+    pub fn set_activatable(&mut self, activatable: bool) {
+        if self.activatable == activatable {
+            return;
+        }
+        self.activatable = activatable;
         unsafe {
             let mut ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
             if activatable {
@@ -354,6 +360,13 @@ pub fn is_ctrl_shift_down() -> bool {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT};
         (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0
             && (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0
+    }
+}
+
+pub fn is_left_mouse_down() -> bool {
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
     }
 }
 

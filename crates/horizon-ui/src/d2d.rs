@@ -10,13 +10,15 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINE_JOIN_ROUND, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
-    D2D1_STROKE_STYLE_PROPERTIES, D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_CAP_STYLE_ROUND, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP,
+    D2D1_EXTEND_MODE_WRAP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_UNIT_MODE_DIPS, D2D1CreateFactory, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Factory, ID2D1Factory1, ID2D1GradientStopCollection,
+    ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
@@ -120,7 +122,8 @@ pub struct GpuSurface {
     dwrite: IDWriteFactory,
     brush: ID2D1SolidColorBrush,
     round_stroke: Option<ID2D1StrokeStyle>,
-    grain_bitmap: Option<ID2D1Bitmap1>,
+    grain_brush: Option<ID2D1BitmapBrush1>,
+    specular_stops: Option<ID2D1GradientStopCollection>,
     bitmap_cache: HashMap<String, ID2D1Bitmap1>,
     format_cache: HashMap<(u8, u32, u8), IDWriteTextFormat>,
     width_px: u32,
@@ -256,7 +259,7 @@ impl GpuSurface {
                 dpiY: 96.0,
                 ..Default::default()
             };
-            let grain_bitmap = dc
+            let grain_brush = dc
                 .CreateBitmap(
                     D2D_SIZE_U {
                         width: 64,
@@ -265,6 +268,34 @@ impl GpuSurface {
                     Some(grain_px.as_ptr() as *const _),
                     64 * 4,
                     &grain_props,
+                )
+                .ok()
+                .and_then(|bmp| {
+                    let bb_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                        extendModeX: D2D1_EXTEND_MODE_WRAP,
+                        extendModeY: D2D1_EXTEND_MODE_WRAP,
+                        interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    };
+                    dc.CreateBitmapBrush(&bmp, Some(&bb_props), None)
+                        .ok()
+                        .inspect(|b| b.SetOpacity(0.24))
+                });
+
+            let spec_stops_arr = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, 0.065)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: to_d2d_color(Color::rgba(1.0, 1.0, 1.0, 0.005)),
+                },
+            ];
+            let specular_stops = rt
+                .CreateGradientStopCollection(
+                    &spec_stops_arr,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
                 )
                 .ok();
 
@@ -281,7 +312,8 @@ impl GpuSurface {
                 dwrite,
                 brush,
                 round_stroke,
-                grain_bitmap,
+                grain_brush,
+                specular_stops,
                 bitmap_cache: HashMap::new(),
                 format_cache: HashMap::new(),
                 width_px: w,
@@ -589,13 +621,36 @@ impl GpuSurface {
         // Neutral graphite base
         self.fill_rounded_rect(rect, radius, Color::GLASS_BASE.with_alpha(op));
 
-        // Subtle vertical specular gradient
-        self.fill_linear_gradient_v(
-            rect,
-            radius,
-            Color::rgba(1.0, 1.0, 1.0, 0.065),
-            Color::rgba(1.0, 1.0, 1.0, 0.005),
-        );
+        // Subtle vertical specular gradient (reuses cached stop collection)
+        if let Some(ref coll) = self.specular_stops {
+            unsafe {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: D2D_POINT_2F {
+                        x: rect.x,
+                        y: rect.y,
+                    },
+                    endPoint: D2D_POINT_2F {
+                        x: rect.x,
+                        y: rect.bottom(),
+                    },
+                };
+                if let Ok(grad) = self.rt.CreateLinearGradientBrush(&props, None, coll) {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: to_d2d_rect(rect),
+                        radiusX: radius,
+                        radiusY: radius,
+                    };
+                    self.dc.FillRoundedRectangle(&rr, &grad);
+                }
+            }
+        } else {
+            self.fill_linear_gradient_v(
+                rect,
+                radius,
+                Color::rgba(1.0, 1.0, 1.0, 0.065),
+                Color::rgba(1.0, 1.0, 1.0, 0.005),
+            );
+        }
 
         // Whisper-quiet system accent wash (never neon)
         let tint = accent_strength.clamp(0.0, 1.0) * 0.08;
@@ -608,29 +663,18 @@ impl GpuSurface {
             );
         }
 
-        // Subtle procedural optical grain clipped safely inside panel
-        if let Some(ref grain) = self.grain_bitmap {
-            self.push_clip(rect.inset(1.0));
-            let mut gx = rect.x;
-            while gx < rect.right() {
-                let mut gy = rect.y;
-                while gy < rect.bottom() {
-                    let tile = Rect::new(gx, gy, 64.0, 64.0);
-                    unsafe {
-                        self.dc.DrawBitmap(
-                            grain,
-                            Some(&to_d2d_rect(tile)),
-                            0.22,
-                            windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                            None,
-                            None,
-                        );
-                    }
-                    gy += 64.0;
-                }
-                gx += 64.0;
+        // Single-draw-call procedural optical grain perfectly clipped to rounded corners
+        if let Some(ref grain_brush) = self.grain_brush {
+            let inner = rect.inset(0.5);
+            let inner_r = (radius - 0.5).max(0.0);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: to_d2d_rect(inner),
+                radiusX: inner_r,
+                radiusY: inner_r,
+            };
+            unsafe {
+                self.dc.FillRoundedRectangle(&rr, grain_brush);
             }
-            self.pop_clip();
         }
 
         // Crisp 1px perimeter hairline rim
@@ -856,6 +900,9 @@ impl GpuSurface {
                     .CreateBitmap(size, Some(bmp.pixels.as_ptr() as *const _), pitch, &props)
             };
             if let Ok(d2d_bmp) = created {
+                if self.bitmap_cache.len() >= 128 {
+                    self.bitmap_cache.clear();
+                }
                 self.bitmap_cache.insert(key.to_string(), d2d_bmp);
             }
         }

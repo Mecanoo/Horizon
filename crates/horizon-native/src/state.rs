@@ -4,20 +4,22 @@ use horizon_core::launcher::{LauncherApp, PinnedApp};
 use horizon_core::media::MediaState;
 use horizon_core::storage::HorizonConfig;
 use horizon_core::system_stats::{SystemStats, WeatherData};
-use horizon_core::windows_mgr::WindowItem;
+use horizon_core::windows_mgr::{HideMode, WindowItem};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct AppSnapshot {
     pub config: HorizonConfig,
     pub accent: WindowsAccent,
-    pub windows: Vec<WindowItem>,
-    pub pinned: Vec<PinnedApp>,
-    pub installed_apps: Vec<LauncherApp>,
-    pub audio: AudioState,
+    pub windows: Arc<Vec<WindowItem>>,
+    pub pinned: Arc<Vec<PinnedApp>>,
+    pub installed_apps: Arc<Vec<LauncherApp>>,
+    pub audio: Arc<AudioState>,
     pub power: PowerStatus,
-    pub media: MediaState,
+    pub media: Arc<MediaState>,
     pub stats: SystemStats,
-    pub weather: Option<WeatherData>,
-    pub zenith_fullscreen_hidden: bool,
-    pub harbor_fullscreen_hidden: bool,
+    pub weather: Option<Arc<WeatherData>>,
+    pub zenith_hide_mode: HideMode,
+    pub harbor_hide_mode: HideMode,
+    pub harbor_overlapped: bool,
 }

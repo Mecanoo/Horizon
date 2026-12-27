@@ -7,7 +7,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW,
-    MF_SEPARATOR, MF_STRING, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TrackPopupMenu,
 };
 use windows::core::PCWSTR;
 
@@ -17,6 +18,7 @@ pub const CMD_TOGGLE_HARBOR: u16 = 1003;
 pub const CMD_TOGGLE_TASKBAR: u16 = 1004;
 pub const CMD_RESTORE_TASKBAR: u16 = 1005;
 pub const CMD_QUIT: u16 = 1006;
+pub const CMD_TOGGLE_SMART_AUTOHIDE: u16 = 1007;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -56,7 +58,7 @@ impl TrayIcon {
         Ok(Self { hwnd, uid })
     }
 
-    pub fn show_menu(&self, hide_taskbar_enabled: bool) {
+    pub fn show_menu(&self, hide_taskbar_enabled: bool, smart_auto_hide_enabled: bool) {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
@@ -65,10 +67,20 @@ impl TrayIcon {
                 let w = to_wide(label);
                 let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
             };
+            let append_check = |id: u16, label: &str, checked: bool| {
+                let w = to_wide(label);
+                let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
+                let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
+            };
             append(CMD_OPEN_LAUNCHER, "Abrir Launcher (Alt+Espacio)");
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append(CMD_TOGGLE_ZENITH, "Mostrar / Ocultar Zenith");
             append(CMD_TOGGLE_HARBOR, "Mostrar / Ocultar Harbor");
+            append_check(
+                CMD_TOGGLE_SMART_AUTOHIDE,
+                "Ocultar automáticamente (Smart)",
+                smart_auto_hide_enabled,
+            );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append(
                 CMD_TOGGLE_TASKBAR,

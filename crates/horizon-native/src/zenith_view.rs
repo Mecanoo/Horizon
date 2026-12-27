@@ -1,11 +1,13 @@
 use crate::state::AppSnapshot;
 use chrono::{Datelike, Local, Timelike};
 use horizon_core::system_stats::weather_description_es;
+use horizon_core::windows_mgr::HideMode;
 use horizon_ui::color::{Color, nested_radius};
 use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
 use horizon_ui::geom::{HitMap, Point, Rect};
 use horizon_ui::icons_vec::{VectorIcon, draw_vector_icon};
 use horizon_ui::spring::{Spring, SpringConfig};
+use std::time::{Duration, Instant};
 
 pub const ZENITH_WIN_W: f32 = 520.0;
 pub const ZENITH_WIN_H: f32 = 280.0;
@@ -22,6 +24,7 @@ pub enum ZenithTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZenithAction {
+    PanelBg,
     ToggleExpand,
     SelectTab(ZenithTab),
     MediaPrev,
@@ -46,6 +49,9 @@ pub struct ZenithView {
     pub press_scale: Spring,
     pub hit_map: HitMap<ZenithAction>,
     pub eq_phase: f32,
+    pub last_pill_rect: Rect,
+    last_hover_at: Option<Instant>,
+    was_hidden: bool,
 }
 
 impl ZenithView {
@@ -68,7 +74,28 @@ impl ZenithView {
             press_scale: Spring::new(1.0, SpringConfig::press()),
             hit_map: HitMap::new(),
             eq_phase: 0.0,
+            last_pill_rect: Rect::new((ZENITH_WIN_W - 240.0) * 0.5, 8.0, 240.0, 36.0),
+            last_hover_at: None,
+            was_hidden: false,
         }
+    }
+
+    pub fn is_fully_hidden(&self) -> bool {
+        self.y_offset.target < 0.0 && (self.y_offset.value + self.height.value) <= 0.5
+    }
+
+    pub fn wants_peek(&self, snap: &AppSnapshot, cursor: Option<Point>) -> bool {
+        if snap.config.auto_hide_fullscreen && snap.zenith_hide_mode == HideMode::Fullscreen {
+            return false;
+        }
+        cursor
+            .map(|p| {
+                p.y >= -2.0
+                    && p.y <= 10.0
+                    && p.x >= ZENITH_WIN_W * 0.20
+                    && p.x <= ZENITH_WIN_W * 0.80
+            })
+            .unwrap_or(false)
     }
 
     pub fn is_animating(&self, snap: &AppSnapshot) -> bool {
@@ -82,16 +109,43 @@ impl ZenithView {
             || !self.ram_anim.is_settled_eps(0.05)
             || !self.hover_breath.is_settled_eps(0.05)
             || !self.press_scale.is_settled_eps(0.002)
-            || (snap.media.is_playing && !snap.zenith_fullscreen_hidden)
+            || (snap.media.is_playing && !self.is_fully_hidden())
     }
 
     pub fn tick(&mut self, dt: f32, snap: &AppSnapshot, cursor: Option<Point>) {
-        let peek = snap.zenith_fullscreen_hidden
+        let dt = dt.clamp(0.001, 0.05);
+        let at_top_edge = self.wants_peek(snap, cursor);
+        let over_pill = !self.is_fully_hidden()
             && cursor
-                .map(|p| p.y <= 14.0 && p.x >= ZENITH_WIN_W * 0.25 && p.x <= ZENITH_WIN_W * 0.75)
+                .map(|p| self.last_pill_rect.expand(6.0).contains(p))
                 .unwrap_or(false);
-        let hidden =
-            snap.config.auto_hide_fullscreen && snap.zenith_fullscreen_hidden && !peek && !self.expanded;
+        if at_top_edge || over_pill || self.expanded {
+            self.last_hover_at = Some(Instant::now());
+        }
+        let within_grace = self
+            .last_hover_at
+            .map(|t| t.elapsed() < Duration::from_millis(480))
+            .unwrap_or(false);
+
+        let hidden = if snap.config.auto_hide_fullscreen
+            && snap.zenith_hide_mode == HideMode::Fullscreen
+        {
+            self.expanded = false;
+            true
+        } else if snap.config.smart_auto_hide && snap.zenith_hide_mode == HideMode::Maximized {
+            !self.expanded && !at_top_edge && !within_grace
+        } else {
+            false
+        };
+
+        if hidden != self.was_hidden {
+            self.y_offset.set_config(if hidden {
+                SpringConfig::apple_exit()
+            } else {
+                SpringConfig::from_preset(&snap.config.spring_preset)
+            });
+            self.was_hidden = hidden;
+        }
 
         // Asymmetric enter/exit spring tuning: deliberate expand, snappier collapse
         let morph_cfg = if self.expanded {
@@ -114,7 +168,7 @@ impl ZenithView {
             232.0 + self.hover_breath.value
         };
         let target_h = if self.expanded { 214.0 } else { 36.0 };
-        let target_y = if hidden { -52.0 } else { 8.0 };
+        let target_y = if hidden { -58.0 } else { 8.0 };
 
         self.width.set_target(target_w);
         self.height.set_target(target_h);
@@ -174,7 +228,9 @@ impl ZenithView {
 
     pub fn handle_click(&mut self, p: Point) -> Option<ZenithAction> {
         let action = self.hit_map.hit_test(p).copied();
-        self.pressed = action;
+        if action != Some(ZenithAction::PanelBg) {
+            self.pressed = action;
+        }
         match action {
             Some(ZenithAction::ToggleExpand) => {
                 self.expanded = !self.expanded;
@@ -219,6 +275,7 @@ impl ZenithView {
         }
 
         let pill = Rect::new(x, y, w, h);
+        self.last_pill_rect = pill;
         let radius = if self.height.value > 54.0 {
             22.0
         } else {
@@ -228,6 +285,16 @@ impl ZenithView {
         let accent_tint = if snap.media.is_playing { 0.35 } else { 0.0 };
 
         gpu.draw_glass_panel(pill, radius, snap.config.glass_opacity, accent, accent_tint);
+
+        // Register solid background hit region immediately so gaps never click through
+        if self.expanded {
+            self.hit_map.push(pill, ZenithAction::PanelBg);
+        } else if self.height.value < 90.0 {
+            self.hit_map.push(pill, ZenithAction::ToggleExpand);
+            if self.hover == Some(ZenithAction::ToggleExpand) {
+                gpu.fill_rounded_rect(pill.inset(1.0), (radius - 1.0).max(0.0), Color::rgba(1.0, 1.0, 1.0, 0.045));
+            }
+        }
 
         let now = Local::now();
         let hhmm = if snap.config.use_24h {
@@ -249,9 +316,6 @@ impl ZenithView {
         // Compact pill view (clean crossfade out when expanding)
         if self.height.value < 90.0 {
             let compact_a = (1.0 - (self.height.value - 36.0) / 48.0).clamp(0.0, 1.0);
-            if !self.expanded {
-                self.hit_map.push(pill, ZenithAction::ToggleExpand);
-            }
             gpu.push_clip(pill.inset(2.0));
             if snap.media.has_session {
                 let eq_x = pill.x + 16.0;

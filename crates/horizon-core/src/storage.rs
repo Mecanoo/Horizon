@@ -10,6 +10,7 @@ static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 #[serde(default)]
 pub struct HorizonConfig {
     pub hide_native_taskbar: bool,
+    pub smart_auto_hide: bool,
     pub auto_hide_fullscreen: bool,
     pub show_zenith: bool,
     pub show_harbor: bool,
@@ -27,6 +28,7 @@ impl Default for HorizonConfig {
     fn default() -> Self {
         Self {
             hide_native_taskbar: true,
+            smart_auto_hide: true,
             auto_hide_fullscreen: true,
             show_zenith: true,
             show_harbor: true,
@@ -104,6 +106,7 @@ mod tests {
         let back: HorizonConfig = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back.spring_preset, "gelatina");
         assert!(back.hide_native_taskbar);
+        assert!(back.smart_auto_hide);
         assert!((back.glass_opacity - 0.80).abs() < f32::EPSILON);
     }
 }

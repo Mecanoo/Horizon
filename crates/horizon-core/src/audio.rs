@@ -1,13 +1,13 @@
 use serde::Serialize;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct AudioDeviceInfo {
     pub id: String,
     pub name: String,
     pub is_default: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct AudioSessionInfo {
     pub pid: u32,
     pub name: String,
@@ -15,7 +15,7 @@ pub struct AudioSessionInfo {
     pub muted: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct AudioState {
     pub volume: u32,
     pub muted: bool,
@@ -24,7 +24,7 @@ pub struct AudioState {
     pub input_devices: Vec<AudioDeviceInfo>,
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct PowerStatus {
     pub has_battery: bool,
     pub percent: u8,

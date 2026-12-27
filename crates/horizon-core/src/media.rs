@@ -1,13 +1,6 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
 
-#[cfg(windows)]
-static THUMB_CACHE: Mutex<Option<(String, Option<Vec<u8>>)>> = Mutex::new(None);
-#[cfg(not(windows))]
-#[allow(dead_code)]
-static THUMB_CACHE: Mutex<Option<(String, Option<Vec<u8>>)>> = Mutex::new(None);
-
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct MediaState {
     pub has_session: bool,
     pub title: String,
@@ -27,12 +20,9 @@ pub struct LyricsResult {
 
 #[cfg(windows)]
 fn read_smtc_state() -> MediaState {
-    use windows::{
-        Media::Control::{
-            GlobalSystemMediaTransportControlsSessionManager,
-            GlobalSystemMediaTransportControlsSessionPlaybackStatus,
-        },
-        Storage::Streams::DataReader,
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
 
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
@@ -100,39 +90,6 @@ fn read_smtc_state() -> MediaState {
         })
         .unwrap_or((0.0, 0.0));
 
-    let cache_key = format!("{}::{}", artist, title);
-    let cached_thumb = {
-        let guard = THUMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .as_ref()
-            .filter(|(k, _)| k == &cache_key)
-            .map(|(_, v)| v.clone())
-    };
-
-    let thumbnail_bytes = match cached_thumb {
-        Some(val) => val,
-        None => {
-            let loaded = (|| -> Option<Vec<u8>> {
-                let thumb_ref = props.Thumbnail().ok()?;
-                let stream = thumb_ref.OpenReadAsync().ok()?.get().ok()?;
-                let size = stream.Size().ok()? as u32;
-                if size == 0 || size > 5_000_000 {
-                    return None;
-                }
-                let input = stream.GetInputStreamAt(0).ok()?;
-                let reader = DataReader::CreateDataReader(&input).ok()?;
-                let bytes_loaded = reader.LoadAsync(size).ok()?.get().ok()?;
-                let mut buf = vec![0u8; bytes_loaded as usize];
-                reader.ReadBytes(&mut buf).ok()?;
-                Some(buf)
-            })();
-
-            let mut guard = THUMB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some((cache_key, loaded.clone()));
-            loaded
-        }
-    };
-
     MediaState {
         has_session: !title.is_empty() || !artist.is_empty(),
         title,
@@ -141,7 +98,7 @@ fn read_smtc_state() -> MediaState {
         is_playing,
         position_secs,
         duration_secs,
-        thumbnail_bytes,
+        thumbnail_bytes: None,
     }
 }
 

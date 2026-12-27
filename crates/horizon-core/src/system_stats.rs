@@ -4,7 +4,7 @@ use serde_json::Value;
 #[cfg(windows)]
 use std::sync::Mutex;
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
 pub struct SystemStats {
     pub cpu_percent: u8,
     pub ram_percent: u8,

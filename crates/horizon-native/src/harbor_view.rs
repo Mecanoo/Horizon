@@ -1,6 +1,7 @@
 use crate::state::AppSnapshot;
 use horizon_core::icons;
 use horizon_core::launcher::{SearchEntry, SearchEntryKind, build_search_results};
+use horizon_core::windows_mgr::HideMode;
 use horizon_ui::color::{Color, nested_radius};
 use horizon_ui::d2d::{FontKind, GpuSurface, TextAlign};
 use horizon_ui::geom::{HitMap, Point, Rect};
@@ -25,6 +26,8 @@ pub enum HarborPanel {
 
 #[derive(Debug, Clone)]
 pub enum HarborAction {
+    DockBg,
+    PanelBg,
     ToggleLauncher,
     ToggleAudio,
     ShowDesktop,
@@ -96,6 +99,12 @@ pub struct HarborView {
     tooltip_x: Spring,
     tooltip_y: Spring,
     tooltip_w: Spring,
+    pub last_dock_rect: Rect,
+    pub last_panel_rect: Option<Rect>,
+    pub last_dock_w: f32,
+    pub last_dock_h: f32,
+    last_hover_at: Option<Instant>,
+    was_hidden: bool,
 }
 
 impl HarborView {
@@ -127,7 +136,43 @@ impl HarborView {
             tooltip_x: Spring::new(HARBOR_WIN_W * 0.5, SpringConfig::snappy()),
             tooltip_y: Spring::new(HARBOR_WIN_H - 96.0, SpringConfig::snappy()),
             tooltip_w: Spring::new(72.0, SpringConfig::snappy()),
+            last_dock_rect: Rect::new((HARBOR_WIN_W - 420.0) * 0.5, HARBOR_WIN_H - 70.0, 420.0, 56.0),
+            last_panel_rect: None,
+            last_dock_w: 420.0,
+            last_dock_h: 56.0,
+            last_hover_at: None,
+            was_hidden: false,
         }
+    }
+
+    pub fn is_fully_hidden(&self) -> bool {
+        self.dock_y_offset.target >= 88.0
+            && self.dock_y_offset.value >= 86.0
+            && self.panel == HarborPanel::None
+            && self.panel_progress.value <= 0.01
+    }
+
+    pub fn wants_peek(&self, snap: &AppSnapshot, cursor: Option<Point>) -> bool {
+        if snap.config.auto_hide_fullscreen && snap.harbor_hide_mode == HideMode::Fullscreen {
+            return false;
+        }
+        cursor
+            .map(|p| {
+                p.y >= HARBOR_WIN_H - 8.0
+                    && p.y <= HARBOR_WIN_H + 4.0
+                    && p.x >= 0.0
+                    && p.x <= HARBOR_WIN_W
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn tooltip_pending_ready(&self) -> bool {
+        self.panel == HarborPanel::None
+            && !self.tooltip_shown
+            && self
+                .tooltip_hover_since
+                .map(|t| t.elapsed() >= Duration::from_millis(180))
+                .unwrap_or(false)
     }
 
     pub fn is_animating(&self) -> bool {
@@ -139,7 +184,6 @@ impl HarborView {
             || !self.tooltip_y.is_settled_eps(0.1)
             || !self.tooltip_w.is_settled_eps(0.1)
             || self.slot_anims.values().any(|s| s.is_animating())
-            || self.tooltip_hover_since.is_some()
     }
 
     /// Toggles the native Power Launcher.
@@ -215,12 +259,54 @@ impl HarborView {
     }
 
     pub fn tick(&mut self, dt: f32, snap: &AppSnapshot, cursor: Option<Point>) {
-        let peek = snap.harbor_fullscreen_hidden
-            && cursor.map(|p| p.y >= HARBOR_WIN_H - 12.0).unwrap_or(false);
-        let hide_dock = snap.config.auto_hide_fullscreen
-            && snap.harbor_fullscreen_hidden
-            && !peek
-            && self.panel == HarborPanel::None;
+        let dt = dt.clamp(0.001, 0.05);
+        let at_bottom_edge = self.wants_peek(snap, cursor);
+        let over_ui = !self.is_fully_hidden()
+            && cursor
+                .map(|p| {
+                    self.last_dock_rect.expand(12.0).contains(p)
+                        || self
+                            .last_panel_rect
+                            .map(|r| r.expand(6.0).contains(p))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        if at_bottom_edge
+            || over_ui
+            || self.panel != HarborPanel::None
+            || self.dragging_master
+            || self.dragging_pid.is_some()
+        {
+            self.last_hover_at = Some(Instant::now());
+        }
+        let within_grace = self
+            .last_hover_at
+            .map(|t| t.elapsed() < Duration::from_millis(540))
+            .unwrap_or(false);
+
+        let hide_dock = if snap.config.auto_hide_fullscreen
+            && snap.harbor_hide_mode == HideMode::Fullscreen
+        {
+            if self.panel != HarborPanel::None {
+                self.close_panel();
+            }
+            true
+        } else if snap.config.smart_auto_hide
+            && (snap.harbor_hide_mode == HideMode::Maximized || snap.harbor_overlapped)
+        {
+            self.panel == HarborPanel::None && !at_bottom_edge && !within_grace
+        } else {
+            false
+        };
+
+        if hide_dock != self.was_hidden {
+            self.dock_y_offset.set_config(if hide_dock {
+                SpringConfig::apple_exit()
+            } else {
+                SpringConfig::from_preset(&snap.config.spring_preset)
+            });
+            self.was_hidden = hide_dock;
+        }
 
         if self.panel == HarborPanel::None {
             self.panel_progress.set_config(SpringConfig::apple_exit());
@@ -229,7 +315,7 @@ impl HarborView {
             self.panel_progress.set_config(SpringConfig::apple_quiet());
             self.panel_progress.set_target(1.0);
         }
-        self.dock_y_offset.set_target(if hide_dock { 92.0 } else { 0.0 });
+        self.dock_y_offset.set_target(if hide_dock { 96.0 } else { 0.0 });
         self.panel_progress.step(dt);
         self.dock_y_offset.step(dt);
 
@@ -360,7 +446,7 @@ impl HarborView {
         let mut slots = Vec::new();
         let mut open_by_id: HashSet<String> = HashSet::new();
 
-        for p in &snap.pinned {
+        for p in snap.pinned.iter() {
             if let Some(w) = snap.windows.iter().find(|w| w.app_id == p.id) {
                 open_by_id.insert(w.app_id.clone());
                 slots.push(DockSlot {
@@ -386,7 +472,7 @@ impl HarborView {
         }
 
         let mut seen_extra: HashSet<String> = HashSet::new();
-        for w in &snap.windows {
+        for w in snap.windows.iter() {
             if !open_by_id.contains(&w.app_id) && seen_extra.insert(w.app_id.clone()) {
                 slots.push(DockSlot {
                     key: format!("win:{}", w.hwnd),
@@ -417,6 +503,7 @@ impl HarborView {
         self.last_master_slider = None;
         self.last_session_sliders.clear();
         self.last_launcher_rows.clear();
+        self.last_panel_rect = None;
         self.tooltip_target_text = None;
 
         let (win_w, win_h) = gpu.logical_size();
@@ -434,18 +521,31 @@ impl HarborView {
         let sep_w = if slot_count > 0 { 16.0 } else { 0.0 };
         let status_w = 72.0;
 
-        let dock_w = (pad_x * 2.0
-            + (util_count + slot_count) as f32 * base_item
-            + ((util_count + slot_count).saturating_sub(1)) as f32 * gap
-            + sep_w
-            + status_w)
-            .min(win_w - 24.0);
+        let left_area_w = util_count as f32 * base_item + (util_count - 1) as f32 * gap;
+        let max_dock_w = win_w - 24.0;
+        let fixed_w = pad_x * 2.0 + left_area_w + sep_w + status_w;
+        let avail_slots_w = (max_dock_w - fixed_w).max(40.0);
+        let slot_item = if slot_count > 0 {
+            ((avail_slots_w - (slot_count.saturating_sub(1) as f32 * gap)) / slot_count as f32)
+                .clamp(28.0, base_item)
+        } else {
+            base_item
+        };
+        let slots_total_w = if slot_count > 0 {
+            slot_count as f32 * slot_item + slot_count.saturating_sub(1) as f32 * gap
+        } else {
+            0.0
+        };
+
+        let dock_w = (fixed_w + slots_total_w).min(max_dock_w);
         let dock_x = (win_w - dock_w) * 0.5;
         let dock_y = win_h - dock_h - 14.0 + self.dock_y_offset.value;
         let dock_rect = Rect::new(dock_x, dock_y, dock_w, dock_h);
+        self.last_dock_rect = dock_rect;
+        self.last_dock_w = dock_w;
+        self.last_dock_h = dock_h;
 
         // Compute Audio trigger X beforehand so Audio popover stays origin-aware
-        let left_area_w = util_count as f32 * base_item + (util_count - 1) as f32 * gap;
         let left_rects = compute_row_rects(
             Rect::new(dock_rect.x + pad_x, dock_rect.y, left_area_w, dock_rect.h),
             &[base_item, base_item, base_item],
@@ -466,12 +566,14 @@ impl HarborView {
             }
         }
 
-        if dock_y > win_h {
+        if dock_y >= win_h {
             return;
         }
 
         // Quiet Apple HIG + MUJI frosted glass dock bar
         gpu.draw_glass_panel(dock_rect, dock_r, snap.config.glass_opacity, accent, 0.0);
+        // Solid dock background hitbox so gaps between icons never fall through to WS_EX_TRANSPARENT
+        self.hit_map.push(dock_rect, HarborAction::DockBg);
 
         let utils = [
             (
@@ -549,28 +651,28 @@ impl HarborView {
         }
 
         // App icon slots with spring-interpolated magnetic magnification
-        let slot_widths: Vec<f32> = vec![base_item; slot_count];
+        let slot_widths: Vec<f32> = vec![slot_item; slot_count];
         let slot_rects = compute_row_rects(
-            Rect::new(
-                cursor_x,
-                dock_rect.y,
-                (slot_count as f32 * base_item + slot_count.saturating_sub(1) as f32 * gap).max(0.0),
-                dock_rect.h,
-            ),
+            Rect::new(cursor_x, dock_rect.y, slots_total_w, dock_rect.h),
             &slot_widths,
-            base_item,
+            slot_item,
             gap,
         );
 
+        let mag_zone = Rect::new(
+            dock_rect.x - 10.0,
+            dock_rect.y - 16.0,
+            dock_rect.w + 20.0,
+            dock_rect.h + 22.0,
+        );
+        let mag_active = !self.is_fully_hidden()
+            && cursor.map(|c| mag_zone.contains(c)).unwrap_or(false);
+
         for (i, slot) in slots.iter().enumerate() {
             let base = slot_rects[i];
-            let mag = if let Some(c) = cursor {
-                if dock_rect.expand(18.0).contains(c) {
-                    let dist = (c.x - base.center_x()).abs();
-                    (1.0 - dist / 104.0).max(0.0)
-                } else {
-                    0.0
-                }
+            let mag = if mag_active && let Some(c) = cursor {
+                let dist = (c.x - base.center_x()).abs();
+                (1.0 - dist / 104.0).max(0.0)
             } else {
                 0.0
             };
@@ -585,15 +687,18 @@ impl HarborView {
 
             let sc = anim.scale.value * anim.press.value;
             let lift = anim.lift.value;
-            let sz = base_item * sc;
+            let sz = slot_item * sc;
             let draw_r = Rect::new(
                 base.center_x() - sz * 0.5,
                 base.center_y() - sz * 0.5 - lift,
                 sz,
                 sz,
             );
+            // Hit rect covers both base slot and lifted magnified envelope
+            let hit_top = draw_r.y.min(base.y);
+            let hit_r = Rect::new(base.x - 2.0, hit_top, base.w + 4.0, base.bottom() - hit_top);
 
-            let hovered = cursor.map(|c| base.contains(c)).unwrap_or(false);
+            let hovered = cursor.map(|c| hit_r.contains(c)).unwrap_or(false);
             if hovered {
                 self.tooltip_target_text =
                     Some((slot.label.clone(), base.center_x(), dock_rect.y - 10.0 - lift));
@@ -601,6 +706,8 @@ impl HarborView {
 
             if slot.is_focused {
                 gpu.fill_rounded_rect(draw_r, item_r, Color::rgba(1.0, 1.0, 1.0, 0.09));
+            } else if hovered {
+                gpu.fill_rounded_rect(draw_r, item_r, Color::rgba(1.0, 1.0, 1.0, 0.055));
             }
 
             if let Some(bmp) = icons::get_cached_icon(&slot.icon_key) {
@@ -616,7 +723,7 @@ impl HarborView {
                 gpu.draw_text(
                     &initial,
                     draw_r,
-                    14.5 * sc,
+                    14.5 * sc * (slot_item / base_item),
                     Color::TEXT_PRIMARY,
                     FontKind::DisplaySemiBold,
                     TextAlign::Center,
@@ -636,13 +743,23 @@ impl HarborView {
                 );
             }
 
-            self.hit_map.push(base, slot.action.clone());
+            self.hit_map.push(hit_r, slot.action.clone());
+        }
+
+        // Prune stale slot animation entries to keep memory bounded
+        if self.slot_anims.len() > 48 {
+            let active_keys: HashSet<&str> = slots.iter().map(|s| s.key.as_str()).collect();
+            self.slot_anims
+                .retain(|k, _| k.starts_with("util:") || active_keys.contains(k.as_str()));
         }
 
         // Minimalist right-side status readout (volume + optical battery)
         let status_x = dock_rect.right() - status_w;
         gpu.draw_hairline_v(status_x, dock_rect.y + 14.0, dock_rect.bottom() - 14.0);
         let chip_r = Rect::new(status_x + 4.0, dock_rect.y + 8.0, status_w - 10.0, dock_h - 16.0);
+        if cursor.map(|c| chip_r.contains(c)).unwrap_or(false) {
+            gpu.fill_rounded_rect(chip_r, 10.0, Color::rgba(1.0, 1.0, 1.0, 0.08));
+        }
         gpu.draw_text(
             &format!("{}%", snap.audio.volume),
             Rect::new(chip_r.x, chip_r.y + 3.0, chip_r.w, 16.0),
@@ -718,6 +835,7 @@ impl HarborView {
         let x = dock_rect.center_x() - w * 0.5;
         let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
         let panel = Rect::new(x, y, w, h);
+        self.last_panel_rect = Some(panel);
         let pad = 12.0;
         let radius = 20.0;
         let row_r = nested_radius(radius, pad);
@@ -729,6 +847,7 @@ impl HarborView {
             snap.accent.rgb,
             0.0,
         );
+        self.hit_map.push(panel, HarborAction::PanelBg);
         gpu.push_clip(panel.inset(1.0));
 
         // Clean borderless search row with vector magnifier + hairline divider
@@ -892,6 +1011,7 @@ impl HarborView {
         let x = desired_x.clamp(12.0, win_w - w - 12.0);
         let y = dock_rect.y - 12.0 - h + (1.0 - prog) * 10.0;
         let panel = Rect::new(x, y, w, h);
+        self.last_panel_rect = Some(panel);
         let pad = 16.0;
         let radius = 18.0;
 
@@ -902,6 +1022,7 @@ impl HarborView {
             snap.accent.rgb,
             0.0,
         );
+        self.hit_map.push(panel, HarborAction::PanelBg);
         gpu.push_clip(panel.inset(1.0));
 
         // Master volume row (clean editorial, zero card wrapper)

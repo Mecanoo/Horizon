@@ -1,5 +1,13 @@
 use serde::Serialize;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HideMode {
+    #[default]
+    None,
+    Maximized,
+    Fullscreen,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WindowItem {
     pub hwnd: isize,
@@ -17,7 +25,7 @@ pub struct WindowItem {
 
 #[cfg(windows)]
 mod win_impl {
-    use super::WindowItem;
+    use super::{HideMode, WindowItem};
     use crate::icons;
     use std::os::windows::process::CommandExt;
     use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT, WPARAM};
@@ -34,13 +42,16 @@ mod win_impl {
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
         VK_LWIN,
     };
+    use windows::Win32::UI::Shell::{
+        QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumChildWindows, EnumWindows,
-        GW_OWNER, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-        GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-        SetForegroundWindow, ShowWindow, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindow,
+        GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SW_MINIMIZE,
+        SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, WM_CLOSE, WS_CAPTION,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
     };
     use windows::core::PWSTR;
 
@@ -292,33 +303,176 @@ mod win_impl {
         ctx.items
     }
 
-    pub fn is_foreground_fullscreen_on_same_monitor(own_hwnd_val: isize) -> bool {
-        let own_hwnd = HWND(own_hwnd_val as *mut core::ffi::c_void);
+    struct OverlapCheck {
+        own_pid: u32,
+        own_monitor: windows::Win32::Graphics::Gdi::HMONITOR,
+        dock_left: i32,
+        dock_right: i32,
+        dock_top: i32,
+        overlaps: bool,
+    }
+
+    unsafe extern "system" fn enum_overlap_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
+            let st = &mut *(lparam.0 as *mut OverlapCheck);
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == st.own_pid {
+                return BOOL(1);
+            }
+
+            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let is_tool = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
+            let is_app = (ex_style & WS_EX_APPWINDOW.0) != 0;
+            if is_tool && !is_app {
+                return BOOL(1);
+            }
+
+            let mut cloaked: u32 = 0;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return BOOL(1);
+            }
+
+            let mut class_buf = [0u16; 128];
+            let len = GetClassNameW(hwnd, &mut class_buf);
+            if len > 0 {
+                let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+                if matches!(
+                    class_name.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
+                ) {
+                    return BOOL(1);
+                }
+            }
+
+            let win_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if win_mon != st.own_monitor {
+                return BOOL(1);
+            }
+
+            if IsZoomed(hwnd).as_bool() {
+                st.overlaps = true;
+                return BOOL(0);
+            }
+
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_ok() {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w > 80
+                    && h > 80
+                    && rect.bottom > st.dock_top
+                    && rect.right > st.dock_left
+                    && rect.left < st.dock_right
+                {
+                    st.overlaps = true;
+                    return BOOL(0);
+                }
+            }
+
+            BOOL(1)
+        }
+    }
+
+    pub fn detect_hide_mode_on_monitor(own_hwnd_val: isize) -> HideMode {
+        let own_hwnd = HWND(own_hwnd_val as *mut core::ffi::c_void);
+        let own_pid = std::process::id();
+        unsafe {
+            if let Ok(state) = SHQueryUserNotificationState()
+                && (state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE)
+            {
+                return HideMode::Fullscreen;
+            }
+
             let fg = GetForegroundWindow();
             if fg.0.is_null() || fg == own_hwnd {
-                return false;
+                return HideMode::None;
             }
-            let own_mon = MonitorFromWindow(own_hwnd, MONITOR_DEFAULTTONEAREST);
-            let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-            if own_mon != fg_mon {
-                return false;
+
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == 0 || fg_pid == own_pid {
+                return HideMode::None;
             }
+
             let mut class_buf = [0u16; 64];
             let len = GetClassNameW(fg, &mut class_buf);
             if len > 0 {
                 let class = String::from_utf16_lossy(&class_buf[..len as usize]);
                 if matches!(
                     class.as_str(),
-                    "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+                    "Progman"
+                        | "WorkerW"
+                        | "Shell_TrayWnd"
+                        | "Shell_SecondaryTrayWnd"
+                        | "Windows.UI.Core.CoreWindow"
                 ) {
-                    return false;
+                    return HideMode::None;
                 }
             }
+
+            let own_mon = MonitorFromWindow(own_hwnd, MONITOR_DEFAULTTONEAREST);
+            let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if own_mon != fg_mon {
+                return HideMode::None;
+            }
+
             let mut wr = RECT::default();
             if GetWindowRect(fg, &mut wr).is_err() {
-                return false;
+                return HideMode::None;
             }
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(own_mon, &mut mi).as_bool() {
+                return HideMode::None;
+            }
+            let mr = mi.rcMonitor;
+            let zoomed = IsZoomed(fg).as_bool();
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            let borderless = (style & WS_CAPTION.0) == 0 && (style & WS_THICKFRAME.0) == 0;
+            let covers_monitor = wr.left <= mr.left
+                && wr.top <= mr.top
+                && wr.right >= mr.right
+                && wr.bottom >= mr.bottom;
+
+            if covers_monitor && (borderless || !zoomed) {
+                HideMode::Fullscreen
+            } else if zoomed {
+                HideMode::Maximized
+            } else {
+                HideMode::None
+            }
+        }
+    }
+
+    pub fn check_dock_overlapped(
+        own_hwnd_val: isize,
+        dock_w_logical: f32,
+        dock_h_logical: f32,
+        dpi_scale: f32,
+    ) -> bool {
+        let own_hwnd = HWND(own_hwnd_val as *mut core::ffi::c_void);
+        let scale = dpi_scale.clamp(0.5, 4.0);
+        unsafe {
+            let own_mon = MonitorFromWindow(own_hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -327,7 +481,24 @@ mod win_impl {
                 return false;
             }
             let mr = mi.rcMonitor;
-            wr.left <= mr.left && wr.top <= mr.top && wr.right >= mr.right && wr.bottom >= mr.bottom
+            let center_x = (mr.left + mr.right) / 2;
+            let half_w = ((dock_w_logical.max(200.0) * scale) * 0.5).round() as i32;
+            let dock_top = mr.bottom - ((dock_h_logical.max(56.0) + 16.0) * scale).round() as i32;
+
+            let mut check = OverlapCheck {
+                own_pid: std::process::id(),
+                own_monitor: own_mon,
+                dock_left: center_x - half_w,
+                dock_right: center_x + half_w,
+                dock_top,
+                overlaps: false,
+            };
+
+            let _ = EnumWindows(
+                Some(enum_overlap_cb),
+                LPARAM(&mut check as *mut OverlapCheck as isize),
+            );
+            check.overlaps
         }
     }
 
@@ -539,16 +710,37 @@ pub fn get_open_windows() -> Vec<WindowItem> {
     }
 }
 
-pub fn is_foreground_fullscreen(own_hwnd: isize) -> bool {
+pub fn detect_hide_mode(own_hwnd: isize) -> HideMode {
     #[cfg(windows)]
     {
-        win_impl::is_foreground_fullscreen_on_same_monitor(own_hwnd)
+        win_impl::detect_hide_mode_on_monitor(own_hwnd)
     }
     #[cfg(not(windows))]
     {
         let _ = own_hwnd;
+        HideMode::None
+    }
+}
+
+pub fn is_dock_overlapped(
+    own_hwnd: isize,
+    dock_w_logical: f32,
+    dock_h_logical: f32,
+    dpi_scale: f32,
+) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::check_dock_overlapped(own_hwnd, dock_w_logical, dock_h_logical, dpi_scale)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (own_hwnd, dock_w_logical, dock_h_logical, dpi_scale);
         false
     }
+}
+
+pub fn is_foreground_fullscreen(own_hwnd: isize) -> bool {
+    detect_hide_mode(own_hwnd) == HideMode::Fullscreen
 }
 
 pub fn focus_or_toggle_window(hwnd: isize) {
