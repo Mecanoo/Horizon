@@ -15,6 +15,7 @@ param(
     [switch]$OnlyHarbor,
     [switch]$OnlyZenith,
     [switch]$InstallOnly,
+    [switch]$KeepScancodeMap,
     [string]$TargetUser = "$env:USERDOMAIN\$env:USERNAME"
 )
 
@@ -180,13 +181,18 @@ if ($InstallOnly) {
         Register-FastLogonTask -TaskName 'Horizon - Zenith' -ExePath $zenithExe -UserId $TargetUser
         Register-FastLogonTask -TaskName 'Horizon - Harbor' -ExePath $harborExe -UserId $TargetUser
 
-        # Restaurar tecla Win real si existia el Scancode Map anterior (para que funcionen Win+Shift+S, Win+D, etc.)
+        # Restaurar tecla Win real si existia el Scancode Map anterior (salvo -KeepScancodeMap)
         $kbLayoutKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Keyboard Layout'
         $existingMap = Get-ItemProperty -Path $kbLayoutKey -Name 'Scancode Map' -ErrorAction SilentlyContinue
         if ($existingMap) {
-            Write-Step "Eliminando Scancode Map antiguo para restaurar todos los atajos Win + tecla..."
-            Remove-ItemProperty -Path $kbLayoutKey -Name 'Scancode Map' -ErrorAction SilentlyContinue
-            Write-Host "  [OK] Scancode Map eliminado. Reinicia el PC una vez para recuperar Win + Shift + S / Win + D / etc." -ForegroundColor Yellow
+            if ($KeepScancodeMap) {
+                Write-Step "Conservando Scancode Map existente (-KeepScancodeMap)."
+                Write-Host "  [INFO] No se elimino Scancode Map del registro." -ForegroundColor Cyan
+            } else {
+                Write-Step "Eliminando Scancode Map antiguo para restaurar todos los atajos Win + tecla..."
+                Remove-ItemProperty -Path $kbLayoutKey -Name 'Scancode Map' -ErrorAction SilentlyContinue
+                Write-Host "  [OK] Scancode Map eliminado. Reinicia el PC una vez para recuperar Win + Shift + S / Win + D / etc." -ForegroundColor Yellow
+            }
         }
 
         exit 0
@@ -243,6 +249,9 @@ $elevArgs = @(
     '-InstallOnly',
     '-TargetUser', "`"$TargetUser`""
 )
+if ($KeepScancodeMap) {
+    $elevArgs += '-KeepScancodeMap'
+}
 $elevProc = Start-Process powershell.exe -Verb RunAs -ArgumentList $elevArgs -Wait -PassThru
 if ($elevProc.ExitCode -ne 0) {
     throw "La fase de instalacion fallo o fue cancelada (codigo $($elevProc.ExitCode))."

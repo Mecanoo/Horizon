@@ -1226,16 +1226,68 @@ mod pc_win {
         Ok(())
     }
 
-    pub fn launch_or_focus_target(target: &str) -> Result<String, String> {
+    fn validate_launch_target(target: &str) -> Result<(), String> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return Err("Objetivo vacío".to_string());
         }
+        if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            return Err("El objetivo contiene caracteres no permitidos".to_string());
+        }
+        if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+            return Err("Rutas de red (UNC) bloqueadas por seguridad".to_string());
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        // Detect URI schemes (<scheme>: where scheme len >= 2 and starts with ASCII letter,
+        // avoiding Windows drive letters like C:\...)
+        if let Some(colon) = lower.find(':') {
+            let prefix = &lower[..colon];
+            let looks_like_scheme = prefix.len() >= 2
+                && prefix.as_bytes()[0].is_ascii_alphabetic()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.');
+            if looks_like_scheme {
+                let allowed = lower.starts_with("https://")
+                    || lower.starts_with("http://")
+                    || lower.starts_with("ms-settings:")
+                    || lower.starts_with("spotify:")
+                    || lower.starts_with("discord:");
+                if !allowed {
+                    return Err(format!("Esquema URI no permitido por seguridad: {}:", prefix));
+                }
+                return Ok(());
+            }
+        }
+
+        const BLOCKED_EXTS: &[&str] = &[
+            "bat", "cmd", "ps1", "psm1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr",
+            "pif", "reg", "msi", "msp", "com",
+        ];
+        if let Some(ext) = Path::new(trimmed).extension().and_then(|e| e.to_str()) {
+            let ext_lower = ext.to_ascii_lowercase();
+            if BLOCKED_EXTS.contains(&ext_lower.as_str()) {
+                return Err(format!(
+                    "Extensión .{} bloqueada al abrir desde el asistente",
+                    ext_lower
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn launch_or_focus_target(target: &str) -> Result<String, String> {
+        let trimmed = target.trim();
+        validate_launch_target(trimmed)?;
         let lower = trimmed.to_ascii_lowercase();
 
         if lower.starts_with("http://")
             || lower.starts_with("https://")
-            || lower.starts_with("ms-")
+            || lower.starts_with("ms-settings:")
+            || lower.starts_with("spotify:")
+            || lower.starts_with("discord:")
             || Path::new(trimmed).exists()
         {
             shell_open_target(trimmed)?;

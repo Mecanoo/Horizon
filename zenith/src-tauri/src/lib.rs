@@ -8,6 +8,7 @@ mod media;
 mod notifications;
 mod overlay;
 mod screen;
+mod secrets;
 mod shelf;
 mod storage;
 mod system_stats;
@@ -116,6 +117,10 @@ pub fn run() {
             discord_rpc::get_discord_voice_state,
             discord_rpc::discord_toggle_mute,
             discord_rpc::discord_toggle_deafen,
+            secrets::get_discord_secret_status,
+            secrets::save_discord_client_secret,
+            secrets::clear_discord_secrets,
+            secrets::migrate_legacy_discord_secrets,
             media::get_media_state,
             media::media_control,
             media::media_seek,

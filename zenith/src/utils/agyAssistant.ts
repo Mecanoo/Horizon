@@ -233,9 +233,15 @@ export function describeHorizonAction(payload: Record<string, unknown>): {
     case 'timer_stop':
       return { label: 'Detener temporizador', requiresConfirm: false }
     case 'launch_app':
-      return { label: `Abrir ${String(payload.target ?? 'aplicación')}`, requiresConfirm: false }
-    case 'copy_text':
-      return { label: 'Copiar texto al portapapeles', requiresConfirm: false }
+      return { label: `Abrir ${String(payload.target ?? 'aplicación')}`, requiresConfirm: true }
+    case 'copy_text': {
+      const raw = String(payload.text ?? '').replace(/\s+/g, ' ').trim()
+      const preview = raw.length > 36 ? `${raw.slice(0, 36)}…` : raw
+      return {
+        label: preview ? `Copiar «${preview}»` : 'Copiar texto al portapapeles',
+        requiresConfirm: true,
+      }
+    }
     case 'close_app':
       return { label: `Cerrar ${String(payload.app ?? 'aplicación')}`, requiresConfirm: true }
     case 'system': {

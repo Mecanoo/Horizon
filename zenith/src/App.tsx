@@ -447,6 +447,11 @@ export function App() {
   const [discordRpcUser, setDiscordRpcUser] = useState<string | null>(null)
   const [discordRpcConnecting, setDiscordRpcConnecting] = useState(false)
   const [discordRpcError, setDiscordRpcError] = useState<string | null>(null)
+  const [discordSecretInput, setDiscordSecretInput] = useState('')
+  const [discordSecretStatus, setDiscordSecretStatus] = useState<{
+    has_client_secret: boolean
+    has_tokens: boolean
+  }>({ has_client_secret: false, has_tokens: false })
   const [agyModels, setAgyModels] = useState<AgyModel[]>([])
   const [agyModelsLoading, setAgyModelsLoading] = useState(false)
   const [shelfItems, setShelfItems] = useState<ShelfItem[]>([])
@@ -762,49 +767,76 @@ export function App() {
     }
   }, [settings.showBluetoothHud])
 
+  useEffect(() => {
+    let active = true
+    void invoke<{ has_client_secret: boolean; has_tokens: boolean }>('get_discord_secret_status')
+      .then((st) => {
+        if (active && st) setDiscordSecretStatus(st)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [])
+
   const handleConnectDiscordRpc = useCallback(async () => {
     setDiscordRpcConnecting(true)
     setDiscordRpcError(null)
     try {
       const res = await invoke<{
         username: string
-        access_token: string
-        refresh_token?: string | null
+        has_client_secret: boolean
+        has_tokens: boolean
       }>('connect_discord_rpc', {
         clientId: settings.discordClientId,
-        clientSecret: settings.discordClientSecret,
+        clientSecret: discordSecretInput.trim() || null,
       })
       setDiscordRpcUser(res.username)
-      updateSetting('discordAccessToken', res.access_token)
-      if (res.refresh_token) {
-        updateSetting('discordRefreshToken', res.refresh_token)
-      }
+      setDiscordSecretStatus({
+        has_client_secret: res.has_client_secret,
+        has_tokens: res.has_tokens,
+      })
+      setDiscordSecretInput('')
       setDiscordVoice((prev) => ({ ...prev, connected: true }))
     } catch (err) {
       setDiscordRpcError(String(err))
     } finally {
       setDiscordRpcConnecting(false)
     }
-  }, [settings.discordClientId, settings.discordClientSecret, updateSetting])
+  }, [settings.discordClientId, discordSecretInput])
 
   const handleDisconnectDiscordRpc = useCallback(async () => {
     await invoke('disconnect_discord_rpc').catch(() => {})
     setDiscordRpcUser(null)
-    updateSetting('discordAccessToken', '')
-    updateSetting('discordRefreshToken', '')
+    setDiscordSecretStatus((prev) => ({ ...prev, has_tokens: false }))
     setDiscordVoice(EMPTY_DISCORD_VOICE)
     setDiscordRpcError(null)
-  }, [updateSetting])
+  }, [])
 
-  // Auto-reconnect silently on startup & retry until Discord Desktop is ready (with auto token refresh)
+  const handleClearDiscordSecret = useCallback(async () => {
+    await invoke('disconnect_discord_rpc').catch(() => {})
+    await invoke<{ has_client_secret: boolean; has_tokens: boolean }>('clear_discord_secrets', {
+      clearClientSecret: true,
+    })
+      .then((st) => {
+        if (st) setDiscordSecretStatus(st)
+      })
+      .catch(() => {
+        setDiscordSecretStatus({ has_client_secret: false, has_tokens: false })
+      })
+    setDiscordSecretInput('')
+    setDiscordRpcUser(null)
+    setDiscordVoice(EMPTY_DISCORD_VOICE)
+    setDiscordRpcError(null)
+  }, [])
+
+  // Auto-reconnect silently on startup & retry until Discord Desktop is ready (using DPAPI-stored tokens)
   useEffect(() => {
-    const hasSavedAuth =
-      Boolean(settings.discordAccessToken.trim()) || Boolean(settings.discordRefreshToken.trim())
     if (
       !settings.showDiscordCallHud ||
       !settings.discordRpcEnabled ||
       !settings.discordClientId.trim() ||
-      !hasSavedAuth ||
+      !discordSecretStatus.has_tokens ||
       discordVoice.connected
     ) {
       return
@@ -817,23 +849,18 @@ export function App() {
       try {
         const res = await invoke<{
           username: string
-          access_token: string
-          refresh_token?: string | null
+          has_client_secret: boolean
+          has_tokens: boolean
         }>('reconnect_discord_rpc', {
           clientId: settings.discordClientId,
-          clientSecret: settings.discordClientSecret || null,
-          accessToken: settings.discordAccessToken,
-          refreshToken: settings.discordRefreshToken || null,
         })
         if (cancelled) return
         setDiscordRpcUser(res.username)
         setDiscordRpcError(null)
-        if (res.access_token && res.access_token !== settings.discordAccessToken) {
-          updateSetting('discordAccessToken', res.access_token)
-        }
-        if (res.refresh_token && res.refresh_token !== settings.discordRefreshToken) {
-          updateSetting('discordRefreshToken', res.refresh_token)
-        }
+        setDiscordSecretStatus({
+          has_client_secret: res.has_client_secret,
+          has_tokens: res.has_tokens,
+        })
         setDiscordVoice((prev) => ({ ...prev, connected: true }))
       } catch {
         // Discord Desktop may still be starting up; retry silently on next interval
@@ -852,11 +879,8 @@ export function App() {
     settings.showDiscordCallHud,
     settings.discordRpcEnabled,
     settings.discordClientId,
-    settings.discordClientSecret,
-    settings.discordAccessToken,
-    settings.discordRefreshToken,
+    discordSecretStatus.has_tokens,
     discordVoice.connected,
-    updateSetting,
   ])
 
   // Poll Discord RPC voice participants when connected
@@ -3116,6 +3140,10 @@ export function App() {
                 discordRpcUser={discordRpcUser}
                 discordRpcConnecting={discordRpcConnecting}
                 discordRpcError={discordRpcError}
+                discordSecretInput={discordSecretInput}
+                onDiscordSecretInputChange={setDiscordSecretInput}
+                discordHasSavedSecret={discordSecretStatus.has_client_secret}
+                onClearDiscordSecret={() => void handleClearDiscordSecret()}
                 onConnectDiscordRpc={() => void handleConnectDiscordRpc()}
                 onDisconnectDiscordRpc={() => void handleDisconnectDiscordRpc()}
               />

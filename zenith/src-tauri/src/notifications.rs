@@ -527,8 +527,11 @@ fn load_image_as_data_uri(src: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.starts_with("https://") || trimmed.starts_with("http://") || trimmed.starts_with("data:") {
+    if trimmed.starts_with("https://") || trimmed.starts_with("data:") {
         return Some(trimmed.to_string());
+    }
+    if trimmed.starts_with("http://") {
+        return None;
     }
 
     let raw_path = if let Some(rest) = trimmed.strip_prefix("file:///") {
