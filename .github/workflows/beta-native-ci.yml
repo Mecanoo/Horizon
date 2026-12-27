@@ -1,0 +1,39 @@
+name: Horizon Native (Beta) CI
+
+on:
+  push:
+    branches:
+      - beta
+  workflow_dispatch:
+
+jobs:
+  build-windows-native:
+    name: Build horizon.exe (Windows MSVC)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets
+
+      - name: Build release binary (horizon.exe)
+        run: cargo build --release -p horizon-native
+
+      - name: Upload horizon.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: horizon-native-win64
+          path: target/release/horizon.exe
+          if-no-files-found: error

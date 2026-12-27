@@ -1,0 +1,17 @@
+[package]
+name = "horizon-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Horizon Native — Unified zero-WebView Windows 11 desktop suite (Zenith + Harbor)"
+
+[[bin]]
+name = "horizon"
+path = "src/main.rs"
+
+[dependencies]
+horizon-core = { path = "../horizon-core" }
+horizon-ui = { path = "../horizon-ui" }
+chrono.workspace = true
+tokio.workspace = true
