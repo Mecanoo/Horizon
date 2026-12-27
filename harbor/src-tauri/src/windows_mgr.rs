@@ -300,6 +300,8 @@ mod win_impl {
             // they must be launched via `shell:AppsFolder\<AUMID>`.
             let launch_path = if let Some(aumid) = icons::get_aumid_for_pid(pid) {
                 format!("shell:AppsFolder\\{}", aumid)
+            } else if let Some(stable) = resolve_stable_versioned_exe(&exe_path) {
+                stable
             } else {
                 exe_path.clone()
             };
@@ -479,6 +481,136 @@ mod win_impl {
         None
     }
 
+    fn is_versioned_app_dir(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        for prefix in ["app-", "phoenix-"] {
+            if let Some(rest) = lower.strip_prefix(prefix) {
+                if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn parse_version_key(dir_name: &str) -> Vec<u64> {
+        let after_dash = dir_name
+            .split_once('-')
+            .map(|(_, rest)| rest)
+            .unwrap_or(dir_name);
+        after_dash
+            .split('.')
+            .map(|seg| {
+                let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+                digits.parse::<u64>().unwrap_or(0)
+            })
+            .collect()
+    }
+
+    /// Resolves Squirrel/auto-updating versioned paths (e.g. `...\Discord\app-1.0.9273\Discord.exe`)
+    /// to either the stable root launcher (`...\Discord\Discord.exe`) or the newest installed version folder.
+    fn resolve_stable_versioned_exe(exe_path: &str) -> Option<String> {
+        let path = std::path::Path::new(exe_path);
+        let ext_ok = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !ext_ok {
+            return None;
+        }
+        let file_name = path.file_name()?;
+        let version_dir = path.parent()?;
+        let version_dir_name = version_dir.file_name()?.to_str()?;
+        let app_root = version_dir.parent()?;
+
+        let has_updater = app_root.join("Update.exe").is_file();
+        if !is_versioned_app_dir(version_dir_name) && !has_updater {
+            return None;
+        }
+
+        let stable_root = app_root.join(file_name);
+        if stable_root.is_file() {
+            return Some(stable_root.to_string_lossy().to_string());
+        }
+
+        if path.exists() {
+            return None;
+        }
+
+        let desired_prefix = version_dir_name
+            .split_once('-')
+            .map(|(p, _)| p.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        let entries = std::fs::read_dir(app_root).ok()?;
+        let mut best: Option<(bool, Vec<u64>, String, std::path::PathBuf)> = None;
+        for entry in entries.flatten() {
+            let dir_path = entry.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            let Some(dir_name) = dir_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_versioned_app_dir(dir_name) {
+                continue;
+            }
+            let candidate = dir_path.join(file_name);
+            if !candidate.is_file() {
+                continue;
+            }
+            let same_prefix = !desired_prefix.is_empty()
+                && dir_name
+                    .split_once('-')
+                    .is_some_and(|(p, _)| p.eq_ignore_ascii_case(&desired_prefix));
+            let ver_key = parse_version_key(dir_name);
+            let name_key = dir_name.to_ascii_lowercase();
+            let replace = match &best {
+                None => true,
+                Some((b_pref, b_ver, b_name, _)) => {
+                    (same_prefix, &ver_key, &name_key) > (*b_pref, b_ver, b_name)
+                }
+            };
+            if replace {
+                best = Some((same_prefix, ver_key, name_key, candidate));
+            }
+        }
+
+        best.map(|(_, _, _, p)| p.to_string_lossy().to_string())
+    }
+
+    fn launch_via_squirrel_update(exe_path: &str, as_admin: bool) -> bool {
+        if as_admin {
+            return false;
+        }
+        let path = std::path::Path::new(exe_path);
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let Some(version_dir) = path.parent() else {
+            return false;
+        };
+        let Some(version_dir_name) = version_dir.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        if !is_versioned_app_dir(version_dir_name) {
+            return false;
+        }
+        let Some(app_root) = version_dir.parent() else {
+            return false;
+        };
+        let updater = app_root.join("Update.exe");
+        if !updater.is_file() {
+            return false;
+        }
+        std::process::Command::new(&updater)
+            .args(["--processStart", file_name])
+            .current_dir(app_root)
+            .creation_flags(DETACHED_FLAGS)
+            .spawn()
+            .is_ok()
+    }
+
     /// Launches a target natively via ShellExecuteW (`"open"` or `"runas"` for Admin),
     /// with parent working-directory preservation for local executables and zero File Explorer fallbacks.
     fn shell_execute(verb: &str, target: &str, work_dir: Option<&str>) -> bool {
@@ -621,24 +753,35 @@ mod win_impl {
             }
         }
 
+        // Auto-repair stale versioned paths (e.g. Squirrel apps like Discord after an update)
+        let mut effective = trimmed.to_string();
+        if !std::path::Path::new(&effective).exists() {
+            if let Some(repaired) = resolve_stable_versioned_exe(&effective) {
+                effective = repaired;
+            } else if launch_via_squirrel_update(&effective, as_admin) {
+                return Ok(());
+            }
+        }
+        let effective_lower = effective.to_ascii_lowercase();
+
         // Native ShellExecuteW ("runas" for Admin elevation, "open" for fast direct launch)
         // Terminals/shells default to %USERPROFILE% instead of inheriting C:\Program Files\Harbor.
-        let work_dir = if is_terminal_or_shell_target(&lower) {
+        let work_dir = if is_terminal_or_shell_target(&effective_lower) {
             home_dir.as_deref()
         } else {
-            std::path::Path::new(trimmed)
+            std::path::Path::new(&effective)
                 .parent()
                 .filter(|p| p.is_dir())
                 .and_then(|p| p.to_str())
                 .or(home_dir.as_deref())
         };
-        let verb = if as_admin && !lower.ends_with(".url") {
+        let verb = if as_admin && !effective_lower.ends_with(".url") {
             "runas"
         } else {
             "open"
         };
 
-        if shell_execute(verb, trimmed, work_dir) {
+        if shell_execute(verb, &effective, work_dir) {
             return Ok(());
         }
 
@@ -647,7 +790,15 @@ mod win_impl {
             return Err("Elevación cancelada o no disponible".to_string());
         }
 
-        launch_via_explorer(trimmed)
+        // Never pass a missing path or .exe/.lnk to explorer.exe, which opens File Explorer instead
+        if effective_lower.ends_with(".exe")
+            || effective_lower.ends_with(".lnk")
+            || !std::path::Path::new(&effective).exists()
+        {
+            return Err(format!("No se encontró o no se pudo abrir la aplicación: {}", effective));
+        }
+
+        launch_via_explorer(&effective)
     }
 
     pub fn reveal_in_explorer(target: &str) -> Result<(), String> {
@@ -672,7 +823,12 @@ mod win_impl {
             trimmed.to_string()
         };
 
-        let normalized = resolved.trim_matches('"').replace('/', "\\");
+        let mut normalized = resolved.trim_matches('"').replace('/', "\\");
+        if !std::path::Path::new(&normalized).exists() {
+            if let Some(repaired) = resolve_stable_versioned_exe(&normalized) {
+                normalized = repaired;
+            }
+        }
         if !std::path::Path::new(&normalized).exists() {
             return Err("Esta app es de Microsoft Store y no tiene carpeta directa".to_string());
         }

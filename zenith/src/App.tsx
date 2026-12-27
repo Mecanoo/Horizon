@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import {
   animate,
   AnimatePresence,
@@ -15,7 +16,11 @@ import {
   CalendarClock,
   ChevronDown,
   ChevronUp,
+  Clock,
+  Cpu,
+  Disc3,
   ExternalLink,
+  FolderOpen,
   Gamepad2,
   HeadphoneOff,
   Headphones,
@@ -24,73 +29,134 @@ import {
   MicOff,
   Mouse,
   Music2,
+  Pause,
   Phone,
+  PhoneOff,
+  Play,
   Settings,
+  SkipBack,
+  SkipForward,
   Sparkles,
   Speaker,
+  Timer,
+  Upload,
   Video,
   VideoOff,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AntigravityChatTab } from './components/AntigravityChatTab'
+import { AntigravityChatTab, type TimerActionBridge } from './components/AntigravityChatTab'
 import { ClockCalendarTab } from './components/ClockCalendarTab'
+import { MediaScrubber } from './components/MediaScrubber'
 import { type MediaState, MusicLyricsTab } from './components/MusicLyricsTab'
 import { type NotificationItem, NotificationsTab } from './components/NotificationsTab'
 import { type AgyModel, SettingsOverlay } from './components/SettingsOverlay'
+import { type ShelfItem, ShelfTab } from './components/ShelfTab'
 import {
   SystemWeatherTab,
   type WeatherData,
   WeatherIcon,
 } from './components/SystemWeatherTab'
+import { TimersTab } from './components/TimersTab'
 import { useCalendarEvents } from './hooks/useCalendarEvents'
 import { useLyrics } from './hooks/useLyrics'
-import { type JellyPreset, useSettings } from './hooks/useSettings'
-import { playNotificationSound } from './utils/sound'
+import { type JellyPreset, type WidgetId, useSettings } from './hooks/useSettings'
+import { formatCountdown, useTimers } from './hooks/useTimers'
+import { readPersistentItem, writePersistentItem } from './utils/persistentStore'
+import {
+  playIncomingCallSound,
+  playNotificationSound,
+  playTimerCompleteSound,
+} from './utils/sound'
 
-type PageId = 'clock' | 'music' | 'chat' | 'system' | 'notifications'
+type PageId = WidgetId
+type QuickPageId = 'call' | 'music'
 
-const PAGES: { id: PageId; label: string }[] = [
-  { id: 'clock', label: 'Hora' },
-  { id: 'music', label: 'Música' },
-  { id: 'chat', label: 'Antigravity' },
-  { id: 'system', label: 'Sistema & Clima' },
-  { id: 'notifications', label: 'Notificaciones' },
+const QUICK_LABELS: Record<QuickPageId, string> = {
+  call: 'Llamada',
+  music: 'Música',
+}
+
+const PAGES: { id: PageId; label: string; shortLabel: string }[] = [
+  { id: 'clock', label: 'Hora', shortLabel: 'Hora' },
+  { id: 'shelf', label: 'Archivos', shortLabel: 'Archivos' },
+  { id: 'timers', label: 'Temporizadores', shortLabel: 'Timer' },
+  { id: 'music', label: 'Música', shortLabel: 'Música' },
+  { id: 'chat', label: 'Antigravity', shortLabel: 'IA' },
+  { id: 'system', label: 'Sistema & Clima', shortLabel: 'Sistema' },
+  { id: 'notifications', label: 'Notificaciones', shortLabel: 'Avisos' },
 ]
+
+function renderPageTabIcon(id: PageId) {
+  switch (id) {
+    case 'clock':
+      return <Clock className="h-3.5 w-3.5 shrink-0" />
+    case 'shelf':
+      return <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+    case 'timers':
+      return <Timer className="h-3.5 w-3.5 shrink-0" />
+    case 'music':
+      return <Music2 className="h-3.5 w-3.5 shrink-0" />
+    case 'chat':
+      return <Sparkles className="h-3.5 w-3.5 shrink-0" />
+    case 'system':
+      return <Cpu className="h-3.5 w-3.5 shrink-0" />
+    case 'notifications':
+      return <Bell className="h-3.5 w-3.5 shrink-0" />
+  }
+}
 
 const NOTIF_DISMISSED_KEY = 'zenith.notifDismissed.v1'
 
 function loadDismissedNotifIds(): Set<number> {
-  try {
-    const raw = localStorage.getItem(NOTIF_DISMISSED_KEY)
-    if (!raw) return new Set()
-    const arr = JSON.parse(raw)
-    return Array.isArray(arr) ? new Set(arr.filter((x) => typeof x === 'number')) : new Set()
-  } catch {
-    return new Set()
-  }
+  const arr = readPersistentItem<unknown>(NOTIF_DISMISSED_KEY)
+  return Array.isArray(arr) ? new Set(arr.filter((x) => typeof x === 'number')) : new Set()
 }
 
 function saveDismissedNotifIds(ids: Set<number>) {
-  try {
-    const trimmed = Array.from(ids).slice(-200)
-    localStorage.setItem(NOTIF_DISMISSED_KEY, JSON.stringify(trimmed))
-  } catch {
-    // Ignore storage errors
-  }
+  const trimmed = Array.from(ids).slice(-200)
+  writePersistentItem(NOTIF_DISMISSED_KEY, trimmed)
 }
 
 const PILL_W_IDLE = 272
 const PILL_W_CALL_AVATARS = 336
 const PILL_W_LYRICS = 438
+const PILL_W_MAX = 620
 const PILL_W_NOTIF = 406
-const PILL_W_CALL_PANEL = 398
+const PILL_W_QUICK = 414
+
+let cachedPillMeasureCtx: CanvasRenderingContext2D | null = null
+
+function measurePillTextWidth(text: string): number {
+  if (!text) return 0
+  if (typeof document !== 'undefined') {
+    if (!cachedPillMeasureCtx) {
+      const canvas = document.createElement('canvas')
+      cachedPillMeasureCtx = canvas.getContext('2d')
+      if (cachedPillMeasureCtx) {
+        cachedPillMeasureCtx.font =
+          '500 11.5px "Plus Jakarta Sans", "Segoe UI Variable Text", -apple-system, sans-serif'
+      }
+    }
+    if (cachedPillMeasureCtx) {
+      return Math.ceil(cachedPillMeasureCtx.measureText(text).width)
+    }
+  }
+  return Math.ceil(text.length * 6.4)
+}
+const QUICK_STAGE_W = PILL_W_QUICK - 32
+const QUICK_PAGE_GAP = 16
+const QUICK_STRIDE = QUICK_STAGE_W + QUICK_PAGE_GAP
 const PILL_H = 38
 const NOTIF_H = 76
-const CALL_PANEL_H = 124
-const CALL_PANEL_AVATARS_H = 164
-const CARD_W = 516
-const CARD_H = 456
+const INCOMING_CALL_H = 144
+const CALL_PANEL_H = 136
+const CALL_PANEL_AVATARS_H = 178
+const MUSIC_PANEL_H = 160
+const MUSIC_PANEL_LYRIC_H = 222
+const QUICK_DOTS_EXTRA_H = 22
+const CARD_W = 592
+const CARD_H = 476
 
 interface DiscordParticipant {
   id: string
@@ -124,6 +190,22 @@ interface WindowsNotification {
   body: string
   icon?: string | null
   timestamp_ms?: number
+}
+
+interface IncomingCallPayload {
+  id: number
+  app: string
+  app_id: string
+  caller: string
+  subtitle: string
+  icon?: string | null
+  is_video: boolean
+  accept_label?: string | null
+  decline_label?: string | null
+  accept_protocol?: string | null
+  decline_protocol?: string | null
+  persistent_toast: boolean
+  timestamp_ms: number
 }
 
 interface BluetoothDevice {
@@ -181,6 +263,11 @@ function formatCallDuration(startedAtMs: number, nowMs: number): string {
     return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
   }
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+}
+
+function isDiscordAppName(app: string): boolean {
+  const lower = app.toLowerCase()
+  return lower.includes('discord') || lower.includes('vesktop')
 }
 
 function getAppAccent(app: string): string {
@@ -298,16 +385,55 @@ function PageSlide({
   )
 }
 
+function QuickSlide({
+  index,
+  trackX,
+  children,
+}: {
+  index: number
+  trackX: MotionValue<number>
+  children: React.ReactNode
+}) {
+  const center = -index * QUICK_STRIDE
+  const inputRange = [center - QUICK_STRIDE, center, center + QUICK_STRIDE]
+
+  const scale = useTransform(trackX, inputRange, [0.9, 1, 0.9])
+  const opacity = useTransform(trackX, inputRange, [0.35, 1, 0.35])
+  const rotateY = useTransform(trackX, inputRange, [10, 0, -10])
+
+  return (
+    <motion.div
+      style={{
+        width: QUICK_STAGE_W,
+        scale,
+        opacity,
+        rotateY,
+        transformPerspective: 900,
+      }}
+      className="h-full shrink-0"
+    >
+      {children}
+    </motion.div>
+  )
+}
+
 export function App() {
   const { settings, updateSetting, resetSettings } = useSettings()
   const [expanded, setExpanded] = useState(false)
   const [carouselVisible, setCarouselVisible] = useState(false)
   const [hudVisible, setHudVisible] = useState(true)
-  const [callPanelOpen, setCallPanelOpen] = useState(false)
+  const [quickPanelOpen, setQuickPanelOpen] = useState(false)
+  const [activeQuickId, setActiveQuickId] = useState<QuickPageId>('call')
+  const [hoveredQuickDot, setHoveredQuickDot] = useState<number | null>(null)
+  const [hoverExpandCharging, setHoverExpandCharging] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
-  const [pageIndex, setPageIndex] = useState(0)
+  const [activePageId, setActivePageId] = useState<PageId>('clock')
   const [agyStreaming, setAgyStreaming] = useState(false)
+  const [agyStatus, setAgyStatus] = useState<string | null>(null)
   const [activeNotif, setActiveNotif] = useState<WindowsNotification | null>(null)
+  const [doNotDisturb, setDoNotDisturb] = useState(false)
+  const [incomingCall, setIncomingCall] = useState<IncomingCallPayload | null>(null)
+  const [incomingCallBusy, setIncomingCallBusy] = useState<'accept' | 'decline' | null>(null)
   const [notifHistory, setNotifHistory] = useState<NotificationItem[]>([])
   const [notifHistoryLoading, setNotifHistoryLoading] = useState(false)
   const dismissedNotifIdsRef = useRef<Set<number>>(loadDismissedNotifIds())
@@ -323,7 +449,11 @@ export function App() {
   const [discordRpcError, setDiscordRpcError] = useState<string | null>(null)
   const [agyModels, setAgyModels] = useState<AgyModel[]>([])
   const [agyModelsLoading, setAgyModelsLoading] = useState(false)
-  const [hoveredDot, setHoveredDot] = useState<number | null>(null)
+  const [shelfItems, setShelfItems] = useState<ShelfItem[]>([])
+  const [fileDragOver, setFileDragOver] = useState(false)
+  const [outboundDragging, setOutboundDragging] = useState(false)
+  const outboundDragRef = useRef(false)
+  const [shelfToast, setShelfToast] = useState<string | null>(null)
   const [now, setNow] = useState(() => new Date())
   const [media, setMedia] = useState<MediaState>(EMPTY_MEDIA)
   const [smoothPos, setSmoothPos] = useState(0)
@@ -333,20 +463,74 @@ export function App() {
     trackKey: '',
     playing: false,
   })
-  const hitTimerRef = useRef<number | null>(null)
+  const seekHoldUntilRef = useRef<number>(0)
   const notifTimerRef = useRef<number | null>(null)
+  const incomingCallTimerRef = useRef<number | null>(null)
+  const suppressIncomingUntilRef = useRef<number>(0)
+  const hoverExpandTimerRef = useRef<number | null>(null)
+  const manualCloseAtRef = useRef<number>(0)
+  const hoverExpandBlockedUntilLeaveRef = useRef<boolean>(false)
   const wheelLockRef = useRef<number>(0)
+  const quickWheelLockRef = useRef<number>(0)
   const expandedAtRef = useRef<number>(0)
+  const expandedRef = useRef<boolean>(expanded)
+  expandedRef.current = expanded
+  const shelfToastTimerRef = useRef<number | null>(null)
   const captureGuardRef = useRef<boolean>(false)
   const cardRef = useRef<HTMLDivElement | null>(null)
   const trackX = useMotionValue(0)
+  const quickTrackX = useMotionValue(0)
 
   const jellyTransition = useMemo(
     () => getJellyTransition(settings.jellyPreset),
     [settings.jellyPreset],
   )
 
-  const lyricsState = useLyrics(media.has_session, media.artist, media.title, smoothPos)
+  const timer = useTimers(() => {
+    playTimerCompleteSound(settings.notificationSoundVolume)
+  })
+
+  const handleAgyTimerAction = useCallback(
+    (act: TimerActionBridge) => {
+      if (act.type === 'timer_start') {
+        timer.startCustom(act.seconds ?? 300, act.label)
+      } else if (act.type === 'timer_pause') {
+        timer.pause()
+      } else if (act.type === 'timer_stop') {
+        timer.stop()
+      }
+    },
+    [timer],
+  )
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      void invoke<{
+        action?: string
+        seconds?: number
+        label?: string
+      } | null>('poll_external_timer_cmd')
+        .then((cmd) => {
+          if (!cmd || !cmd.action) return
+          if (cmd.action === 'start') {
+            timer.startCustom(cmd.seconds ?? 300, cmd.label)
+          } else if (cmd.action === 'pause') {
+            timer.pause()
+          } else if (cmd.action === 'stop') {
+            timer.stop()
+          }
+        })
+        .catch(() => {})
+    }, 2500)
+    return () => window.clearInterval(id)
+  }, [timer])
+
+  const lyricsState = useLyrics(
+    settings.showMusicHud && media.has_session,
+    media.artist,
+    media.title,
+    smoothPos,
+  )
   const calendarState = useCalendarEvents(settings.calendars)
   // Detect upcoming calendar event within the next 15 minutes (or started <= 5 min ago)
   const upcomingEvent = useMemo(() => {
@@ -372,47 +556,152 @@ export function App() {
   }, [settings.showUpcomingEvents, calendarState.events, now])
 
   const hasDiscordAvatars =
-    discordVoice.connected && discordVoice.participants.length > 0
-  const isCallActive = settings.showCallHud && (callState.active || hasDiscordAvatars)
-  const showCallPanel = !expanded && callPanelOpen && isCallActive
-  const showNotifBanner = !expanded && !showCallPanel && Boolean(activeNotif)
-  const showHudLyrics =
+    settings.showDiscordCallHud &&
+    discordVoice.connected &&
+    discordVoice.participants.length > 0
+  const isCallStateAllowed =
+    callState.active &&
+    (isDiscordAppName(callState.app) ? settings.showDiscordCallHud : settings.showCallHud)
+  const isCallActive = isCallStateAllowed || hasDiscordAvatars
+  const musicActive = settings.showMusicHud && media.has_session
+  const musicPlaying = musicActive && media.is_playing
+  const hasCallMusicConflict = isCallActive && musicPlaying
+  const showCallInPill =
+    isCallActive && !(hasCallMusicConflict && settings.hudConflictPriority === 'music')
+  const showMusicInPill = musicActive && !showCallInPill
+  const showCompactCallChip = isCallActive && !showCallInPill
+  const showCompactMusicChip = musicActive && !showMusicInPill
+  const quickPages = useMemo<QuickPageId[]>(() => {
+    const pages: QuickPageId[] = []
+    if (settings.hudConflictPriority === 'music') {
+      if (musicActive) pages.push('music')
+      if (isCallActive) pages.push('call')
+    } else {
+      if (isCallActive) pages.push('call')
+      if (musicActive) pages.push('music')
+    }
+    return pages
+  }, [isCallActive, musicActive, settings.hudConflictPriority])
+  const showIncomingCall = !expanded && Boolean(incomingCall)
+  const showQuickPanel =
+    !expanded && !showIncomingCall && quickPanelOpen && quickPages.length > 0
+  const quickIndex = Math.max(0, quickPages.indexOf(activeQuickId))
+  const effectiveQuickId: QuickPageId | null = showQuickPanel
+    ? (quickPages[quickIndex] ?? quickPages[0] ?? null)
+    : null
+  const showNotifBanner = !expanded && !showIncomingCall && !showQuickPanel && Boolean(activeNotif)
+  const previewNextLyric =
+    lyricsState.nextLine ??
+    (lyricsState.activeIndex < 0 ? (lyricsState.syncedLines[0]?.text ?? null) : null)
+  const showMusicPanelLyric =
     settings.hudLyrics &&
-    !isCallActive &&
+    lyricsState.syncedLines.length > 0 &&
+    Boolean(lyricsState.currentLine || previewNextLyric)
+  const hasSyncedLyrics =
+    settings.showMusicHud &&
+    settings.hudLyrics &&
+    media.has_session &&
+    lyricsState.syncedLines.length > 0
+  const showHudLyrics =
+    settings.showMusicHud &&
+    settings.hudLyrics &&
+    !showCallInPill &&
     media.has_session &&
     media.is_playing &&
     Boolean(lyricsState.currentLine)
+  const visiblePages = useMemo(() => {
+    const filtered = PAGES.filter(
+      (p) => settings.enabledWidgets[p.id] && (p.id !== 'music' || settings.showMusicHud),
+    )
+    return filtered.length > 0 ? filtered : [PAGES[0]]
+  }, [settings.enabledWidgets, settings.showMusicHud])
+  const visiblePagesRef = useRef(visiblePages)
+  visiblePagesRef.current = visiblePages
+  const pageIndex = Math.max(
+    0,
+    visiblePages.findIndex((p) => p.id === activePageId),
+  )
+  const activePageIdRef = useRef<PageId>(activePageId)
+  activePageIdRef.current = activePageId
+  useEffect(() => {
+    const currentId = activePageIdRef.current
+    const idx = visiblePages.findIndex((p) => p.id === currentId)
+    if (idx < 0) {
+      setActivePageId(visiblePages[0]?.id ?? 'clock')
+      trackX.set(0)
+      return
+    }
+    trackX.set(-idx * STRIDE)
+  }, [visiblePages, trackX])
+
   const visibleBtDevices = settings.showBluetoothHud ? btDevices.slice(0, 2) : []
   const showHudWeather = settings.showWeatherHud && Boolean(weather)
   const unreadNotifCount = useMemo(
     () => notifHistory.reduce((acc, n) => acc + (n.unread ? 1 : 0), 0),
     [notifHistory],
   )
+  const showTimerChip =
+    timer.status === 'running' || timer.status === 'paused' || timer.status === 'finished'
   const btExtraW =
+    (showTimerChip ? 66 : 0) +
+    (showCompactCallChip ? 30 : 0) +
+    (showCompactMusicChip ? 30 : 0) +
     (visibleBtDevices.length > 0 ? visibleBtDevices.length * 56 + 10 : 0) +
     (showHudWeather ? 46 : 0) +
     (unreadNotifCount > 0 ? 44 : 0)
 
-  const baseCollapsedW = showCallPanel
-    ? PILL_W_CALL_PANEL
+  const quickDotsExtra = quickPages.length > 1 ? QUICK_DOTS_EXTRA_H : 0
+  const leftClusterW = 104 + btExtraW
+  const baseCollapsedW = showIncomingCall || showQuickPanel
+    ? PILL_W_QUICK
     : showNotifBanner
       ? PILL_W_NOTIF
-      : hasDiscordAvatars && isCallActive
+      : hasDiscordAvatars && showCallInPill
         ? PILL_W_CALL_AVATARS
-        : upcomingEvent && !isCallActive && !agyStreaming
+        : upcomingEvent && !showCallInPill && !agyStreaming
           ? 360
           : showHudLyrics
             ? PILL_W_LYRICS
             : PILL_W_IDLE
-  const collapsedW =
-    showCallPanel || showNotifBanner ? baseCollapsedW : Math.min(480, baseCollapsedW + btExtraW)
-  const collapsedH = showCallPanel
-    ? hasDiscordAvatars
-      ? CALL_PANEL_AVATARS_H
-      : CALL_PANEL_H
-    : showNotifBanner
-      ? NOTIF_H
-      : PILL_H
+
+  let collapsedW: number
+  if (showIncomingCall || showQuickPanel || showNotifBanner) {
+    collapsedW = baseCollapsedW
+  } else if (settings.pillSizeMode === 'manual') {
+    collapsedW = Math.max(260, Math.min(PILL_W_MAX, Math.round(settings.pillManualWidth)))
+  } else if (showHudLyrics && lyricsState.currentLine) {
+    const lyricTextW = measurePillTextWidth(lyricsState.currentLine)
+    const rawW = leftClusterW + lyricTextW + 52
+    const stepped = Math.ceil(rawW / 16) * 16
+    collapsedW = Math.max(Math.max(464, leftClusterW + 210), Math.min(PILL_W_MAX, stepped))
+  } else if (showMusicInPill && !showCallInPill && !agyStreaming && !upcomingEvent) {
+    const titleTextW = measurePillTextWidth(media.title || '')
+    const rawW = leftClusterW + titleTextW + 52
+    const stepped = Math.ceil(rawW / 16) * 16
+    collapsedW = Math.max(Math.max(336, baseCollapsedW + btExtraW), Math.min(540, stepped))
+  } else {
+    collapsedW = Math.min(480, baseCollapsedW + btExtraW)
+  }
+  if (!showIncomingCall && !showQuickPanel && !showNotifBanner && (fileDragOver || shelfToast)) {
+    collapsedW = Math.max(collapsedW, 376)
+  }
+  const collapsedH = showIncomingCall
+    ? INCOMING_CALL_H
+    : showQuickPanel
+      ? (effectiveQuickId === 'call'
+          ? hasDiscordAvatars
+            ? CALL_PANEL_AVATARS_H
+            : CALL_PANEL_H
+          : showMusicPanelLyric
+            ? MUSIC_PANEL_LYRIC_H
+            : MUSIC_PANEL_H) + quickDotsExtra
+      : showNotifBanner
+        ? NOTIF_H
+        : PILL_H
+
+  useEffect(() => {
+    void invoke('update_pill_bounds', { width: collapsedW, height: collapsedH }).catch(() => {})
+  }, [collapsedW, collapsedH])
 
   const loadWeather = useCallback(async () => {
     setWeatherLoading(true)
@@ -438,7 +727,7 @@ export function App() {
     }
   }, [loadWeather])
 
-  // Poll connected Bluetooth devices with battery level every 5s (deferred after initial paint)
+  // Poll connected Bluetooth devices with battery level every 15s (deferred after initial paint)
   useEffect(() => {
     if (!settings.showBluetoothHud) {
       setBtDevices([])
@@ -448,13 +737,24 @@ export function App() {
     const pollBt = async () => {
       try {
         const list = await invoke<BluetoothDevice[]>('get_bluetooth_devices')
-        if (active) setBtDevices(list)
+        if (!active) return
+        setBtDevices((prev) =>
+          prev.length === list.length &&
+          prev.every(
+            (d, i) =>
+              d.name === list[i].name &&
+              d.battery === list[i].battery &&
+              d.kind === list[i].kind,
+          )
+            ? prev
+            : list,
+        )
       } catch {
         // Ignore
       }
     }
-    const startTimer = window.setTimeout(() => void pollBt(), 1500)
-    const id = setInterval(() => void pollBt(), 5000)
+    const startTimer = window.setTimeout(() => void pollBt(), 2000)
+    const id = setInterval(() => void pollBt(), 15000)
     return () => {
       active = false
       window.clearTimeout(startTimer)
@@ -466,15 +766,19 @@ export function App() {
     setDiscordRpcConnecting(true)
     setDiscordRpcError(null)
     try {
-      const res = await invoke<{ username: string; access_token: string }>(
-        'connect_discord_rpc',
-        {
-          clientId: settings.discordClientId,
-          clientSecret: settings.discordClientSecret,
-        },
-      )
+      const res = await invoke<{
+        username: string
+        access_token: string
+        refresh_token?: string | null
+      }>('connect_discord_rpc', {
+        clientId: settings.discordClientId,
+        clientSecret: settings.discordClientSecret,
+      })
       setDiscordRpcUser(res.username)
       updateSetting('discordAccessToken', res.access_token)
+      if (res.refresh_token) {
+        updateSetting('discordRefreshToken', res.refresh_token)
+      }
       setDiscordVoice((prev) => ({ ...prev, connected: true }))
     } catch (err) {
       setDiscordRpcError(String(err))
@@ -487,55 +791,95 @@ export function App() {
     await invoke('disconnect_discord_rpc').catch(() => {})
     setDiscordRpcUser(null)
     updateSetting('discordAccessToken', '')
+    updateSetting('discordRefreshToken', '')
     setDiscordVoice(EMPTY_DISCORD_VOICE)
     setDiscordRpcError(null)
   }, [updateSetting])
 
-  // Auto-reconnect silently on startup if we have a saved Discord token
+  // Auto-reconnect silently on startup & retry until Discord Desktop is ready (with auto token refresh)
   useEffect(() => {
+    const hasSavedAuth =
+      Boolean(settings.discordAccessToken.trim()) || Boolean(settings.discordRefreshToken.trim())
     if (
+      !settings.showDiscordCallHud ||
       !settings.discordRpcEnabled ||
       !settings.discordClientId.trim() ||
-      !settings.discordAccessToken.trim() ||
+      !hasSavedAuth ||
       discordVoice.connected
     ) {
       return
     }
     let cancelled = false
+    let inFlight = false
     const tryReconnect = async () => {
+      if (cancelled || inFlight) return
+      inFlight = true
       try {
-        const user = await invoke<string>('reconnect_discord_rpc', {
+        const res = await invoke<{
+          username: string
+          access_token: string
+          refresh_token?: string | null
+        }>('reconnect_discord_rpc', {
           clientId: settings.discordClientId,
+          clientSecret: settings.discordClientSecret || null,
           accessToken: settings.discordAccessToken,
+          refreshToken: settings.discordRefreshToken || null,
         })
         if (cancelled) return
-        setDiscordRpcUser(user)
+        setDiscordRpcUser(res.username)
+        setDiscordRpcError(null)
+        if (res.access_token && res.access_token !== settings.discordAccessToken) {
+          updateSetting('discordAccessToken', res.access_token)
+        }
+        if (res.refresh_token && res.refresh_token !== settings.discordRefreshToken) {
+          updateSetting('discordRefreshToken', res.refresh_token)
+        }
         setDiscordVoice((prev) => ({ ...prev, connected: true }))
       } catch {
-        // Discord Desktop may not be open yet; keep silent
+        // Discord Desktop may still be starting up; retry silently on next interval
+      } finally {
+        inFlight = false
       }
     }
-    const startTimer = window.setTimeout(() => void tryReconnect(), 2500)
+    const startTimer = window.setTimeout(() => void tryReconnect(), 2000)
+    const retryInterval = window.setInterval(() => void tryReconnect(), 12_000)
     return () => {
       cancelled = true
       window.clearTimeout(startTimer)
+      window.clearInterval(retryInterval)
     }
   }, [
+    settings.showDiscordCallHud,
     settings.discordRpcEnabled,
     settings.discordClientId,
+    settings.discordClientSecret,
     settings.discordAccessToken,
+    settings.discordRefreshToken,
     discordVoice.connected,
+    updateSetting,
   ])
 
   // Poll Discord RPC voice participants when connected
   useEffect(() => {
+    if (!settings.showDiscordCallHud) {
+      setDiscordVoice(EMPTY_DISCORD_VOICE)
+      return
+    }
     if (!discordVoice.connected) return
     let active = true
     const pollVoice = async () => {
       try {
         const vs = await invoke<DiscordVoiceState>('get_discord_voice_state')
         if (!active) return
-        setDiscordVoice(vs)
+        setDiscordVoice((prev) =>
+          prev.connected === vs.connected &&
+          prev.channel_name === vs.channel_name &&
+          prev.self_mute === vs.self_mute &&
+          prev.self_deaf === vs.self_deaf &&
+          prev.participants.length === vs.participants.length
+            ? prev
+            : vs,
+        )
         if (!vs.connected) {
           setDiscordRpcUser(null)
         }
@@ -544,51 +888,156 @@ export function App() {
       }
     }
     void pollVoice()
-    const id = setInterval(() => void pollVoice(), 2000)
+    const id = setInterval(() => void pollVoice(), 4000)
     return () => {
       active = false
       clearInterval(id)
     }
-  }, [discordVoice.connected])
+  }, [settings.showDiscordCallHud, discordVoice.connected])
 
   // Poll active microphone/camera call state
   useEffect(() => {
-    if (!settings.showCallHud) {
+    if (!settings.showCallHud && !settings.showDiscordCallHud) {
       setCallState(EMPTY_CALL)
-      setCallPanelOpen(false)
       void invoke('set_call_panel_visible', { visible: false }).catch(() => {})
       return
     }
     let active = true
     const pollCall = async () => {
       try {
-        const st = await invoke<CallState>('get_call_state')
+        const st = await invoke<CallState>('get_call_state', {
+          includeGeneral: settings.showCallHud,
+          includeDiscord: settings.showDiscordCallHud,
+        })
         if (!active) return
-        setCallState(st)
-        if (!st.active) {
-          setCallPanelOpen(false)
-          void invoke('set_call_panel_visible', { visible: false }).catch(() => {})
-        }
+        setCallState((prev) =>
+          prev.active === st.active &&
+          prev.app === st.app &&
+          prev.mic_muted === st.mic_muted &&
+          prev.speaker_muted === st.speaker_muted &&
+          prev.camera_active === st.camera_active
+            ? prev
+            : st,
+        )
       } catch {
         // Ignore transient errors
       }
     }
-    const startTimer = window.setTimeout(() => void pollCall(), 1000)
-    const id = setInterval(() => void pollCall(), 1500)
+    const startTimer = window.setTimeout(() => void pollCall(), 1500)
+    const id = setInterval(() => void pollCall(), callState.active ? 1500 : 3500)
     return () => {
       active = false
       window.clearTimeout(startTimer)
       clearInterval(id)
     }
-  }, [settings.showCallHud])
+  }, [settings.showCallHud, settings.showDiscordCallHud, callState.active])
 
-  const setCallPanel = useCallback((open: boolean) => {
-    if (open) {
-      expandedAtRef.current = Date.now()
+  const activeQuickIdRef = useRef<QuickPageId>(activeQuickId)
+  activeQuickIdRef.current = activeQuickId
+
+  const clearHoverExpandTimer = useCallback(() => {
+    if (hoverExpandTimerRef.current !== null) {
+      window.clearTimeout(hoverExpandTimerRef.current)
+      hoverExpandTimerRef.current = null
     }
-    setCallPanelOpen(open)
-    void invoke('set_call_panel_visible', { visible: open }).catch(() => {})
+    setHoverExpandCharging(false)
   }, [])
+
+  const setQuickPanel = useCallback(
+    (open: boolean, target?: QuickPageId) => {
+      clearHoverExpandTimer()
+      if (!open) {
+        manualCloseAtRef.current = Date.now()
+        setQuickPanelOpen(false)
+        setHoveredQuickDot(null)
+        return
+      }
+      if (quickPages.length === 0) return
+      const desired = target && quickPages.includes(target) ? target : quickPages[0]
+      const idx = Math.max(0, quickPages.indexOf(desired))
+      setActiveQuickId(desired)
+      setHoveredQuickDot(null)
+      quickTrackX.set(-idx * QUICK_STRIDE)
+      expandedAtRef.current = Date.now()
+      setQuickPanelOpen(true)
+    },
+    [quickPages, quickTrackX, clearHoverExpandTimer],
+  )
+
+  const goToQuickPage = useCallback(
+    (nextIndex: number, instant = false) => {
+      if (quickPages.length === 0) return
+      const clamped = Math.max(0, Math.min(quickPages.length - 1, nextIndex))
+      const nextId = quickPages[clamped]
+      setActiveQuickId(nextId)
+      const targetX = -clamped * QUICK_STRIDE
+      if (instant) {
+        quickTrackX.set(targetX)
+      } else {
+        animate(quickTrackX, targetX, PAGE_SPRING)
+      }
+    },
+    [quickPages, quickTrackX],
+  )
+
+  useEffect(() => {
+    if (quickPages.length === 0) {
+      if (quickPanelOpen) {
+        setQuickPanelOpen(false)
+        setHoveredQuickDot(null)
+      }
+      return
+    }
+    const curr = activeQuickIdRef.current
+    const idx = quickPages.indexOf(curr)
+    if (idx < 0) {
+      setActiveQuickId(quickPages[0])
+      quickTrackX.set(0)
+    } else {
+      quickTrackX.set(-idx * QUICK_STRIDE)
+    }
+  }, [quickPages, quickPanelOpen, quickTrackX])
+
+  useEffect(() => {
+    const callVis = showQuickPanel && effectiveQuickId === 'call'
+    const musicVis = showQuickPanel && effectiveQuickId === 'music'
+    if (musicVis) {
+      void invoke('set_music_panel_visible', { visible: true }).catch(() => {})
+      void invoke('set_call_panel_visible', { visible: false }).catch(() => {})
+    } else {
+      void invoke('set_call_panel_visible', { visible: callVis }).catch(() => {})
+      void invoke('set_music_panel_visible', { visible: false }).catch(() => {})
+    }
+  }, [showQuickPanel, effectiveQuickId])
+
+  const handleMediaControl = async (
+    e: React.MouseEvent,
+    action: 'play_pause' | 'next' | 'previous',
+  ) => {
+    e.stopPropagation()
+    try {
+      await invoke('media_control', { action })
+    } catch {
+      // Ignore if media session disappeared
+    }
+  }
+
+  const handleMediaSeek = useCallback(
+    (targetSecs: number) => {
+      const dur = media.duration_secs > 0 ? media.duration_secs : targetSecs
+      const clamped = Math.max(0, Math.min(dur, targetSecs))
+      seekHoldUntilRef.current = Date.now() + 1400
+      lastSyncRef.current = {
+        ...lastSyncRef.current,
+        pos: clamped,
+        at: Date.now(),
+        playing: media.is_playing,
+      }
+      setSmoothPos(clamped)
+      void invoke('media_seek', { positionSecs: clamped }).catch(() => {})
+    },
+    [media.duration_secs, media.is_playing],
+  )
 
   const effectiveMicMuted = hasDiscordAvatars
     ? discordVoice.self_mute || discordVoice.self_deaf
@@ -627,10 +1076,11 @@ export function App() {
 
   const handleFocusCall = async (e: React.MouseEvent) => {
     e.stopPropagation()
-    if (!callState.app) return
+    const targetApp = callState.app || (hasDiscordAvatars ? 'Discord' : '')
+    if (!targetApp) return
     try {
-      await invoke('focus_call_window', { appName: callState.app })
-      setCallPanel(false)
+      await invoke('focus_call_window', { appName: targetApp })
+      setQuickPanel(false)
     } catch {
       // Ignore
     }
@@ -644,6 +1094,52 @@ export function App() {
     setActiveNotif(null)
     void invoke('set_notification_banner_visible', { visible: false }).catch(() => {})
   }, [])
+
+  const dismissIncomingCall = useCallback(
+    (suppressMs = 0) => {
+      clearHoverExpandTimer()
+      manualCloseAtRef.current = Date.now()
+      hoverExpandBlockedUntilLeaveRef.current = true
+      if (suppressMs > 0) {
+        suppressIncomingUntilRef.current = Date.now() + suppressMs
+        void invoke('suppress_incoming_call_alerts', { ms: suppressMs }).catch(() => {})
+      }
+      if (incomingCallTimerRef.current) {
+        window.clearTimeout(incomingCallTimerRef.current)
+        incomingCallTimerRef.current = null
+      }
+      setIncomingCall(null)
+      setIncomingCallBusy(null)
+      void invoke('set_incoming_call_visible', { visible: false }).catch(() => {})
+    },
+    [clearHoverExpandTimer],
+  )
+
+  const handleRespondIncomingCall = useCallback(
+    async (e: React.MouseEvent, action: 'accept' | 'decline') => {
+      e.stopPropagation()
+      if (!incomingCall || incomingCallBusy) return
+      const payload = {
+        appName: incomingCall.app,
+        appId: incomingCall.app_id || null,
+        action,
+        acceptLabel: incomingCall.accept_label ?? null,
+        declineLabel: incomingCall.decline_label ?? null,
+        protocolUri:
+          action === 'accept'
+            ? (incomingCall.accept_protocol ?? null)
+            : (incomingCall.decline_protocol ?? null),
+      }
+      setIncomingCallBusy(action)
+      dismissIncomingCall(10000)
+      try {
+        await invoke('respond_incoming_call', payload)
+      } catch {
+        // Ignore
+      }
+    },
+    [incomingCall, incomingCallBusy, dismissIncomingCall],
+  )
 
   const loadNotificationHistory = useCallback(async () => {
     setNotifHistoryLoading(true)
@@ -697,14 +1193,14 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    const viewing = expanded && pageIndex === 4
+    const viewing = expanded && activePageId === 'notifications'
     viewingNotifTabRef.current = viewing
     if (viewing) {
       setNotifHistory((prev) =>
         prev.some((n) => n.unread) ? prev.map((n) => (n.unread ? { ...n, unread: false } : n)) : prev,
       )
     }
-  }, [expanded, pageIndex])
+  }, [expanded, activePageId])
 
   const handleDismissHistoryItem = useCallback((id: number) => {
     dismissedNotifIdsRef.current.add(id)
@@ -722,9 +1218,25 @@ export function App() {
     })
   }, [])
 
+  useEffect(() => {
+    let active = true
+    void invoke<boolean>('get_do_not_disturb')
+      .then((enabled) => {
+        if (active) setDoNotDisturb(enabled)
+      })
+      .catch(() => {})
+    const unlistenPromise = listen<boolean>('dnd-changed', (ev) => {
+      setDoNotDisturb(ev.payload)
+    })
+    return () => {
+      active = false
+      void unlistenPromise.then((u) => u())
+    }
+  }, [])
+
   // Listen to Windows toast notifications
   useEffect(() => {
-    if (!settings.showNotifications) {
+    if (!settings.showNotifications || doNotDisturb) {
       dismissNotification()
       return
     }
@@ -765,11 +1277,78 @@ export function App() {
     }
   }, [
     settings.showNotifications,
+    doNotDisturb,
     settings.notificationSound,
     settings.notificationSoundPreset,
     settings.notificationSoundVolume,
     dismissNotification,
   ])
+
+  const incomingCallIdRef = useRef<number | null>(null)
+  incomingCallIdRef.current = incomingCall?.id ?? null
+  const isCallActiveRef = useRef<boolean>(isCallActive)
+  isCallActiveRef.current = isCallActive
+
+  // Listen to incoming calls from Discord, WhatsApp, Teams, Phone Link, etc.
+  useEffect(() => {
+    if (!settings.showCallHud && !settings.showDiscordCallHud) {
+      dismissIncomingCall()
+      return
+    }
+
+    const unlistenIncoming = listen<IncomingCallPayload>('incoming-call', (event) => {
+      const incoming = event.payload
+      const allowed = isDiscordAppName(incoming.app)
+        ? settings.showDiscordCallHud
+        : settings.showCallHud
+      if (!allowed) return
+      if (Date.now() < suppressIncomingUntilRef.current) return
+      if (isCallActiveRef.current) return
+      if (incomingCallIdRef.current === incoming.id) return
+
+      dismissNotification()
+      setQuickPanelOpen(false)
+      if (incomingCallTimerRef.current) {
+        window.clearTimeout(incomingCallTimerRef.current)
+      }
+      setIncomingCallBusy(null)
+      setIncomingCall(incoming)
+      void invoke('set_incoming_call_visible', { visible: true }).catch(() => {})
+
+      if (settings.notificationSound) {
+        playIncomingCallSound(settings.notificationSoundVolume)
+      }
+
+      incomingCallTimerRef.current = window.setTimeout(() => {
+        dismissIncomingCall()
+      }, 30000)
+    })
+
+    const unlistenEnded = listen<number>('incoming-call-ended', (event) => {
+      if (incomingCallIdRef.current === event.payload) {
+        dismissIncomingCall()
+      }
+    })
+
+    return () => {
+      void unlistenIncoming.then((u) => u())
+      void unlistenEnded.then((u) => u())
+    }
+  }, [
+    settings.showCallHud,
+    settings.showDiscordCallHud,
+    settings.notificationSound,
+    settings.notificationSoundVolume,
+    dismissNotification,
+    dismissIncomingCall,
+  ])
+
+  // Auto-dismiss ringing card once a live call connects
+  useEffect(() => {
+    if (isCallActive && incomingCall) {
+      dismissIncomingCall()
+    }
+  }, [isCallActive, incomingCall, dismissIncomingCall])
 
   const loadAgyModels = useCallback(async () => {
     setAgyModelsLoading(true)
@@ -798,7 +1377,9 @@ export function App() {
 
   // Tick every 1s only when seconds / live timers are actually visible; otherwise tick once per minute.
   const needsPerSecondTick =
-    isCallActive || (expanded && (pageIndex === 0 || pageIndex === 4))
+    showCallInPill ||
+    (showQuickPanel && effectiveQuickId === 'call') ||
+    (expanded && (activePageId === 'clock' || activePageId === 'notifications'))
 
   useEffect(() => {
     if (needsPerSecondTick) {
@@ -822,6 +1403,11 @@ export function App() {
   }, [needsPerSecondTick])
 
   useEffect(() => {
+    if (!settings.showMusicHud) {
+      setMedia(EMPTY_MEDIA)
+      setSmoothPos(0)
+      return
+    }
     let active = true
     const poll = async () => {
       try {
@@ -847,8 +1433,9 @@ export function App() {
         const trackChanged = nextTrackKey !== prev.trackKey
         const playStateChanged = state.is_playing !== prev.playing
         const drift = Math.abs(state.position_secs - currentEst)
+        const withinSeekHold = nowMs < seekHoldUntilRef.current && !trackChanged && !playStateChanged
 
-        if (trackChanged || playStateChanged || !state.is_playing || drift > 1.0) {
+        if (!withinSeekHold && (trackChanged || playStateChanged || !state.is_playing || drift > 1.0)) {
           lastSyncRef.current = {
             pos: state.position_secs,
             at: nowMs,
@@ -862,16 +1449,29 @@ export function App() {
       }
     }
     void poll()
-    const pollMs = expanded || showHudLyrics ? 1200 : 2500
+    const pollMs =
+      expanded || (showQuickPanel && effectiveQuickId === 'music') ? 1500 : 3000
     const id = setInterval(() => void poll(), pollMs)
     return () => {
       active = false
       clearInterval(id)
     }
-  }, [expanded, showHudLyrics])
+  }, [settings.showMusicHud, expanded, showQuickPanel, effectiveQuickId, hasSyncedLyrics])
 
   const needsSmoothProgress =
-    media.is_playing && ((expanded && pageIndex === 1) || (hudVisible && showHudLyrics))
+    settings.showMusicHud &&
+    media.is_playing &&
+    ((expanded && activePageId === 'music') ||
+      (showQuickPanel && effectiveQuickId === 'music') ||
+      (hudVisible && hasSyncedLyrics))
+
+  useEffect(() => {
+    if (!media.is_playing || (!hudVisible && lyricsState.syncedLines.length === 0)) return
+    const sync = lastSyncRef.current
+    const elapsed = sync.playing ? Math.max(0, (Date.now() - sync.at) / 1000) : 0
+    const est = sync.pos + elapsed
+    setSmoothPos(media.duration_secs > 0 ? Math.min(est, media.duration_secs) : est)
+  }, [hudVisible, lyricsState.syncedLines.length, media.is_playing, media.duration_secs])
 
   useEffect(() => {
     if (!needsSmoothProgress) return
@@ -879,14 +1479,15 @@ export function App() {
       const elapsed = (Date.now() - lastSyncRef.current.at) / 1000
       const next = lastSyncRef.current.pos + elapsed
       setSmoothPos(media.duration_secs > 0 ? Math.min(next, media.duration_secs) : next)
-    }, 250)
+    }, expanded || showQuickPanel ? 250 : 450)
     return () => clearInterval(id)
-  }, [needsSmoothProgress, media.duration_secs])
+  }, [needsSmoothProgress, media.duration_secs, expanded, showQuickPanel])
 
   const goToPage = useCallback(
     (nextIndex: number, instant = false) => {
-      const clamped = Math.max(0, Math.min(PAGES.length - 1, nextIndex))
-      setPageIndex(clamped)
+      const clamped = Math.max(0, Math.min(visiblePages.length - 1, nextIndex))
+      const nextId = visiblePages[clamped]?.id ?? visiblePages[0]?.id ?? 'clock'
+      setActivePageId(nextId)
       const targetX = -clamped * STRIDE
       if (instant) {
         trackX.set(targetX)
@@ -894,44 +1495,229 @@ export function App() {
         animate(trackX, targetX, PAGE_SPRING)
       }
     },
-    [trackX],
+    [trackX, visiblePages],
   )
 
+  const goToPageId = useCallback(
+    (id: PageId, instant = false) => {
+      const idx = visiblePages.findIndex((p) => p.id === id)
+      goToPage(idx >= 0 ? idx : 0, instant)
+    },
+    [visiblePages, goToPage],
+  )
+  const goToPageIdRef = useRef(goToPageId)
+  goToPageIdRef.current = goToPageId
+
+  const loadShelfItems = useCallback(async () => {
+    try {
+      const items = await invoke<ShelfItem[]>('get_shelf_items')
+      setShelfItems(items)
+    } catch {
+      // Ignore
+    }
+  }, [])
+
+  useEffect(() => {
+    const startTimer = window.setTimeout(() => void loadShelfItems(), 600)
+    return () => window.clearTimeout(startTimer)
+  }, [loadShelfItems])
+
+  useEffect(() => {
+    if (expanded && activePageId === 'shelf') {
+      void loadShelfItems()
+    }
+  }, [expanded, activePageId, loadShelfItems])
+
+  const handleAddShelfPaths = useCallback(async (paths: string[]) => {
+    if (paths.length === 0) return
+    try {
+      const next = await invoke<ShelfItem[]>('add_shelf_paths', { paths })
+      setShelfItems(next)
+    } catch {
+      // Ignore
+    }
+  }, [])
+
+  const handleRemoveShelfItem = useCallback((id: string) => {
+    void invoke<ShelfItem[]>('remove_shelf_item', { id })
+      .then((next) => setShelfItems(next))
+      .catch(() => {})
+  }, [])
+
+  const handleClearShelfItems = useCallback(() => {
+    void invoke<ShelfItem[]>('clear_shelf_items')
+      .then((next) => setShelfItems(next))
+      .catch(() => {})
+  }, [])
+
   const toggleExpand = useCallback(
-    (next: boolean, targetPage?: number) => {
-      if (hitTimerRef.current) {
-        window.clearTimeout(hitTimerRef.current)
-        hitTimerRef.current = null
-      }
+    (next: boolean, targetPage?: PageId) => {
+      clearHoverExpandTimer()
       if (next) {
         expandedAtRef.current = Date.now()
         dismissNotification()
-        setCallPanel(false)
-        if (typeof targetPage === 'number') {
-          goToPage(targetPage, true)
+        setQuickPanel(false)
+        if (targetPage) {
+          goToPageId(targetPage, true)
         }
         void invoke('set_overlay_expanded', { expanded: true }).catch(() => {})
         setExpanded(true)
       } else {
+        manualCloseAtRef.current = Date.now()
         setSettingsOpen(false)
         setExpanded(false)
-        hitTimerRef.current = window.setTimeout(() => {
-          void invoke('set_overlay_expanded', { expanded: false }).catch(() => {})
-        }, 650)
+        void invoke('set_overlay_expanded', { expanded: false }).catch(() => {})
       }
     },
-    [goToPage],
+    [goToPageId, dismissNotification, setQuickPanel, clearHoverExpandTimer],
   )
+
+  const handleOpenShelfItem = useCallback(
+    (item: ShelfItem) => {
+      void invoke('open_shelf_item', { path: item.path })
+        .then(() => {
+          if (settings.closeOnOutsideClick) {
+            toggleExpand(false)
+          }
+        })
+        .catch(() => {
+          void loadShelfItems()
+        })
+    },
+    [settings.closeOnOutsideClick, toggleExpand, loadShelfItems],
+  )
+
+  const handleRevealShelfItem = useCallback(
+    (item: ShelfItem) => {
+      void invoke('reveal_shelf_item', { path: item.path })
+        .then(() => {
+          if (settings.closeOnOutsideClick) {
+            toggleExpand(false)
+          }
+        })
+        .catch(() => {})
+    },
+    [settings.closeOnOutsideClick, toggleExpand],
+  )
+
+  useEffect(() => {
+    const unlistenPromise = getCurrentWebview().onDragDropEvent((event) => {
+      if (outboundDragRef.current) return
+      const ev = event.payload
+      if (ev.type === 'enter') {
+        setFileDragOver(true)
+      } else if (ev.type === 'leave') {
+        setFileDragOver(false)
+      } else if (ev.type === 'drop') {
+        setFileDragOver(false)
+        const paths = ev.paths ?? []
+        if (paths.length === 0) return
+        void invoke<ShelfItem[]>('add_shelf_paths', { paths })
+          .then((next) => {
+            setShelfItems(next)
+            if (!expandedRef.current) {
+              if (shelfToastTimerRef.current) {
+                window.clearTimeout(shelfToastTimerRef.current)
+              }
+              setShelfToast(
+                paths.length === 1
+                  ? '+1 guardado en Archivos'
+                  : `+${paths.length} guardados en Archivos`,
+              )
+              shelfToastTimerRef.current = window.setTimeout(() => {
+                setShelfToast(null)
+                shelfToastTimerRef.current = null
+              }, 2200)
+            } else if (
+              activePageIdRef.current !== 'shelf' &&
+              visiblePagesRef.current.some((p) => p.id === 'shelf')
+            ) {
+              goToPageIdRef.current('shelf')
+            }
+          })
+          .catch(() => {})
+      }
+    })
+    return () => {
+      void unlistenPromise.then((u) => u())
+      if (shelfToastTimerRef.current) {
+        window.clearTimeout(shelfToastTimerRef.current)
+      }
+    }
+  }, [])
+
+  const quickPagesRef = useRef<QuickPageId[]>(quickPages)
+  quickPagesRef.current = quickPages
+  const showCallInPillRef = useRef<boolean>(showCallInPill)
+  showCallInPillRef.current = showCallInPill
+  const showMusicInPillRef = useRef<boolean>(showMusicInPill)
+  showMusicInPillRef.current = showMusicInPill
+  const setQuickPanelRef = useRef(setQuickPanel)
+  setQuickPanelRef.current = setQuickPanel
+  const toggleExpandRef = useRef(toggleExpand)
+  toggleExpandRef.current = toggleExpand
+
+  // Auto-open medium Quick Panel (or full panel if none) after hovering over the small pill for 0.5s
+  useEffect(() => {
+    if (!settings.hoverAutoExpand) {
+      clearHoverExpandTimer()
+      hoverExpandBlockedUntilLeaveRef.current = false
+      return
+    }
+
+    const unlistenPromise = listen<boolean>('pill-hover', (ev) => {
+      if (!ev.payload) {
+        clearHoverExpandTimer()
+        hoverExpandBlockedUntilLeaveRef.current = false
+        return
+      }
+
+      if (Date.now() - manualCloseAtRef.current < 350) {
+        hoverExpandBlockedUntilLeaveRef.current = true
+        return
+      }
+      if (hoverExpandBlockedUntilLeaveRef.current) return
+
+      clearHoverExpandTimer()
+      setHoverExpandCharging(true)
+      hoverExpandTimerRef.current = window.setTimeout(() => {
+        hoverExpandTimerRef.current = null
+        setHoverExpandCharging(false)
+        const pages = quickPagesRef.current
+        if (pages.length > 0) {
+          const target = showCallInPillRef.current
+            ? 'call'
+            : showMusicInPillRef.current
+              ? 'music'
+              : pages[0]
+          setQuickPanelRef.current(true, target)
+        } else {
+          toggleExpandRef.current(true)
+        }
+      }, 500)
+    })
+
+    return () => {
+      clearHoverExpandTimer()
+      void unlistenPromise.then((u) => u())
+    }
+  }, [settings.hoverAutoExpand, clearHoverExpandTimer])
+
+  useEffect(() => {
+    if (expanded || showIncomingCall || showQuickPanel || showNotifBanner || !hudVisible) {
+      clearHoverExpandTimer()
+    }
+  }, [expanded, showIncomingCall, showQuickPanel, showNotifBanner, hudVisible, clearHoverExpandTimer])
 
   // Collapse when clicking outside (window loses OS focus)
   useEffect(() => {
-    if ((!expanded && !showCallPanel) || !settings.closeOnOutsideClick) return
+    if ((!expanded && !showQuickPanel) || !settings.closeOnOutsideClick) return
 
     const handleBlur = () => {
       if (captureGuardRef.current) return
       if (Date.now() - expandedAtRef.current < 180) return
       if (expanded) toggleExpand(false)
-      if (showCallPanel) setCallPanel(false)
+      if (showQuickPanel) setQuickPanel(false)
     }
 
     window.addEventListener('blur', handleBlur)
@@ -941,28 +1727,101 @@ export function App() {
       window.removeEventListener('blur', handleBlur)
       void unlistenPromise.then((u) => u())
     }
-  }, [expanded, showCallPanel, settings.closeOnOutsideClick, toggleExpand, setCallPanel])
+  }, [expanded, showQuickPanel, settings.closeOnOutsideClick, toggleExpand, setQuickPanel])
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!expanded) return
+      if (!expanded && !showQuickPanel) return
       const tag = (e.target as HTMLElement | null)?.tagName
       const isTyping = tag === 'TEXTAREA' || tag === 'INPUT'
       if (e.key === 'Escape') {
         if (settingsOpen) {
           setSettingsOpen(false)
-        } else {
+        } else if (expanded) {
           toggleExpand(false)
+        } else if (showQuickPanel) {
+          setQuickPanel(false)
         }
-      } else if (!isTyping && !settingsOpen && e.key === 'ArrowRight') {
-        goToPage((pageIndex + 1) % PAGES.length)
-      } else if (!isTyping && !settingsOpen && e.key === 'ArrowLeft') {
-        goToPage((pageIndex - 1 + PAGES.length) % PAGES.length)
+      } else if (
+        expanded &&
+        !isTyping &&
+        !settingsOpen &&
+        visiblePages.length > 1 &&
+        e.key === 'ArrowRight'
+      ) {
+        goToPage((pageIndex + 1) % visiblePages.length)
+      } else if (
+        expanded &&
+        !isTyping &&
+        !settingsOpen &&
+        visiblePages.length > 1 &&
+        e.key === 'ArrowLeft'
+      ) {
+        goToPage((pageIndex - 1 + visiblePages.length) % visiblePages.length)
+      } else if (showQuickPanel && quickPages.length > 1 && e.key === 'ArrowRight') {
+        goToQuickPage((quickIndex + 1) % quickPages.length)
+      } else if (showQuickPanel && quickPages.length > 1 && e.key === 'ArrowLeft') {
+        goToQuickPage((quickIndex - 1 + quickPages.length) % quickPages.length)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [expanded, settingsOpen, pageIndex, goToPage, toggleExpand])
+  }, [
+    expanded,
+    showQuickPanel,
+    settingsOpen,
+    pageIndex,
+    visiblePages.length,
+    quickIndex,
+    quickPages.length,
+    goToPage,
+    goToQuickPage,
+    toggleExpand,
+    setQuickPanel,
+  ])
+
+  const handleQuickDragEnd = (_: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
+    if (quickPages.length <= 1) return
+    const projected = quickTrackX.get() + info.velocity.x * 0.16
+    const targetIdx = Math.round(-projected / QUICK_STRIDE)
+    goToQuickPage(targetIdx)
+  }
+
+  const handleQuickWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (quickPages.length <= 1) return
+    const isHorizontal = Math.abs(e.deltaX) > Math.abs(e.deltaY)
+    const delta = isHorizontal ? e.deltaX : e.deltaY
+    if (Math.abs(delta) < 12) return
+
+    const nowMs = Date.now()
+    if (nowMs - quickWheelLockRef.current < 260) return
+    quickWheelLockRef.current = nowMs
+
+    const dir = delta > 0 ? 1 : -1
+    const nextIdx = quickIndex + dir
+    if (nextIdx < 0 || nextIdx >= quickPages.length) {
+      const base = -quickIndex * QUICK_STRIDE
+      animate(quickTrackX, base - dir * 22, {
+        type: 'spring',
+        stiffness: 500,
+        damping: 22,
+        onComplete: () => {
+          animate(quickTrackX, base, { type: 'spring', stiffness: 320, damping: 18 })
+        },
+      })
+      return
+    }
+
+    const nextId = quickPages[nextIdx]
+    setActiveQuickId(nextId)
+    animate(quickTrackX, -nextIdx * QUICK_STRIDE, {
+      type: 'spring',
+      stiffness: 255,
+      damping: 19,
+      mass: 0.9,
+      velocity: -dir * 420,
+    })
+  }
 
   const handleDragEnd = (_: MouseEvent | TouchEvent | PointerEvent, info: PanInfo) => {
     const projected = trackX.get() + info.velocity.x * 0.16
@@ -999,7 +1858,7 @@ export function App() {
     const dir = delta > 0 ? 1 : -1
     const nextIdx = pageIndex + dir
 
-    if (nextIdx < 0 || nextIdx >= PAGES.length) {
+    if (nextIdx < 0 || nextIdx >= visiblePages.length) {
       // Elastic rubber-band bump at edges so the wheel feels physically tactile
       const base = -pageIndex * STRIDE
       animate(trackX, base - dir * 28, {
@@ -1013,7 +1872,8 @@ export function App() {
       return
     }
 
-    setPageIndex(nextIdx)
+    const nextId = visiblePages[nextIdx]?.id ?? visiblePages[0]?.id ?? 'clock'
+    setActivePageId(nextId)
     animate(trackX, -nextIdx * STRIDE, {
       type: 'spring',
       stiffness: 255,
@@ -1045,24 +1905,54 @@ export function App() {
         animate={{
           width: expanded ? CARD_W : collapsedW,
           height: expanded ? CARD_H : collapsedH,
-          y: hudVisible || expanded || showNotifBanner || showCallPanel ? 0 : -64,
-          opacity: hudVisible || expanded || showNotifBanner || showCallPanel ? 1 : 0,
+          y: hudVisible || expanded || showIncomingCall || showNotifBanner || showQuickPanel ? 0 : -64,
+          opacity: outboundDragging
+            ? 0.24
+            : hudVisible || expanded || showIncomingCall || showNotifBanner || showQuickPanel
+              ? 1
+              : 0,
           borderTopLeftRadius: 0,
           borderTopRightRadius: 0,
-          borderBottomLeftRadius: expanded ? 32 : showCallPanel ? 28 : showNotifBanner ? 26 : 22,
-          borderBottomRightRadius: expanded ? 32 : showCallPanel ? 28 : showNotifBanner ? 26 : 22,
+          borderBottomLeftRadius: expanded
+            ? 32
+            : showIncomingCall || showQuickPanel
+              ? 28
+              : showNotifBanner
+                ? 26
+                : 22,
+          borderBottomRightRadius: expanded
+            ? 32
+            : showIncomingCall || showQuickPanel
+              ? 28
+              : showNotifBanner
+                ? 26
+                : 22,
         }}
         transition={jellyTransition}
         whileHover={
-          hudVisible && !expanded && !showNotifBanner && !showCallPanel
+          hudVisible && !expanded && !showIncomingCall && !showNotifBanner && !showQuickPanel
             ? { height: PILL_H + 4, width: collapsedW + 8 }
             : undefined
         }
-        whileTap={!expanded && !showCallPanel ? { scaleX: 1.025, scaleY: 0.92 } : undefined}
+        whileTap={
+          !expanded && !showIncomingCall && !showQuickPanel
+            ? { scaleX: 1.025, scaleY: 0.92 }
+            : undefined
+        }
         onMouseMove={onMouseMove}
         onClick={
-          !expanded && !showCallPanel
+          !expanded && !showIncomingCall && !showQuickPanel
             ? () => {
+                clearHoverExpandTimer()
+                if (shelfToast) {
+                  if (shelfToastTimerRef.current) {
+                    window.clearTimeout(shelfToastTimerRef.current)
+                    shelfToastTimerRef.current = null
+                  }
+                  setShelfToast(null)
+                  toggleExpand(true, 'shelf')
+                  return
+                }
                 if (showNotifBanner && activeNotif) {
                   const notif = activeNotif
                   dismissNotification()
@@ -1075,29 +1965,43 @@ export function App() {
                   }).catch(() => {})
                   return
                 }
-                if (isCallActive) {
-                  setCallPanel(true)
+                if (showCallInPill) {
+                  setQuickPanel(true, 'call')
                   return
                 }
-                const target =
+                if (showMusicInPill && !agyStreaming && !upcomingEvent) {
+                  setQuickPanel(true, 'music')
+                  return
+                }
+                const desiredTarget: PageId | undefined =
                   agyStreaming
-                    ? 2
+                    ? 'chat'
                     : upcomingEvent
-                      ? 0
-                      : pageIndex === 0 && settings.autoOpenMusic && media.has_session
-                        ? 1
+                      ? 'clock'
+                      : activePageId === 'clock' &&
+                          settings.showMusicHud &&
+                          settings.autoOpenMusic &&
+                          media.has_session
+                        ? 'music'
                         : undefined
+                const target =
+                  desiredTarget && visiblePages.some((p) => p.id === desiredTarget)
+                    ? desiredTarget
+                    : undefined
                 toggleExpand(true, target)
               }
             : undefined
         }
         className={`optical-glass group relative overflow-clip text-white ${
-          !expanded && !showCallPanel ? 'pill-sheen cursor-pointer' : ''
+          !expanded && !showIncomingCall && !showQuickPanel ? 'pill-sheen cursor-pointer' : ''
         }`}
         style={{ transformOrigin: 'top center' }}
       >
         {/* Content-driven ambient album tint (only composited when visible & active) */}
-        {(expanded || (hudVisible && media.is_playing)) &&
+        {settings.showMusicHud &&
+          (expanded ||
+            (showQuickPanel && effectiveQuickId === 'music') ||
+            (!showQuickPanel && hudVisible && showMusicInPill && media.is_playing)) &&
           media.has_session &&
           media.thumbnail &&
           settings.albumTint > 0 && (
@@ -1116,156 +2020,502 @@ export function App() {
           animate={{ opacity: expanded ? 0 : 1, y: expanded ? -6 : 0 }}
           transition={{ duration: 0.14 }}
           style={{
-            height: collapsedH,
             pointerEvents: expanded ? 'none' : 'auto',
           }}
-          className="relative z-10 flex w-full items-center justify-between gap-3 px-4"
+          className="relative z-10 flex h-full w-full items-center justify-between gap-3 px-4"
         >
-          {showCallPanel ? (
-            <div className="flex h-full w-full flex-col justify-between py-3">
-              {/* Top call info row */}
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <div
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/15"
-                    style={{
-                      backgroundColor: `${getAppAccent(callState.app)}24`,
-                      color: getAppAccent(callState.app),
-                    }}
-                  >
-                    <AppBrandGlyph app={callState.app} className="h-4 w-4" />
+          {showIncomingCall && incomingCall ? (
+            <div className="relative flex h-full w-full flex-col justify-between py-3">
+              {/* Top incoming caller row */}
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="relative h-11 w-11 shrink-0">
+                    <span className="pointer-events-none absolute -inset-1 animate-ping rounded-full bg-[#34D399]/25" />
+                    {incomingCall.icon ? (
+                      <img
+                        src={incomingCall.icon}
+                        alt={incomingCall.caller}
+                        className="relative h-11 w-11 rounded-full object-cover ring-2 ring-[#34D399]/65 shadow-[0_6px_18px_rgba(0,0,0,0.45)]"
+                      />
+                    ) : (
+                      <div
+                        className="relative flex h-11 w-11 items-center justify-center rounded-full border border-white/18 ring-2 ring-[#34D399]/60 shadow-[0_6px_18px_rgba(0,0,0,0.4)]"
+                        style={{
+                          backgroundColor: `${getAppAccent(incomingCall.app)}28`,
+                          color: getAppAccent(incomingCall.app),
+                        }}
+                      >
+                        <AppBrandGlyph app={incomingCall.app} className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div
+                      className="absolute -right-0.5 -bottom-0.5 flex h-4.5 w-4.5 items-center justify-center rounded-full border border-[#0B0C10] text-white shadow-sm"
+                      style={{ backgroundColor: getAppAccent(incomingCall.app) }}
+                    >
+                      <AppBrandGlyph app={incomingCall.app} className="h-2.5 w-2.5" />
+                    </div>
                   </div>
+
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-display truncate text-xs font-semibold text-white">
-                        {discordVoice.channel_name || callState.app || 'Discord'}
+                      <span
+                        className="font-mono-chip text-[9.5px] font-semibold uppercase tracking-[0.12em]"
+                        style={{ color: getAppAccent(incomingCall.app) }}
+                      >
+                        {incomingCall.app}
                       </span>
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#34D399]" />
-                      <span className="font-mono-chip text-[11px] tabular-nums text-[#34D399]">
-                        {formatCallDuration(callState.started_at_ms, now.getTime())}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 text-[10px] text-white/45">
-                      <span>{effectiveMicMuted ? 'Micro silenciado' : 'Micro activo'}</span>
-                      <span>·</span>
-                      <span className="flex items-center gap-1">
-                        {callState.camera_active ? (
-                          <>
-                            <Video className="h-2.5 w-2.5 text-[#34D399]" />
-                            Cámara activa
-                          </>
-                        ) : (
-                          <>
-                            <VideoOff className="h-2.5 w-2.5 text-white/35" />
-                            Sin cámara
-                          </>
-                        )}
+                      <span className="inline-flex items-center gap-1 rounded-full border border-[#34D399]/35 bg-[#34D399]/16 px-1.5 py-0.5 font-mono-chip text-[9px] font-medium text-[#34D399]">
+                        <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#34D399]" />
+                        {incomingCall.is_video ? 'Videollamada' : 'Llamada entrante'}
                       </span>
                     </div>
+                    <div className="font-display mt-0.5 truncate text-[15px] font-semibold tracking-tight text-white">
+                      {incomingCall.caller || incomingCall.app}
+                    </div>
+                    {incomingCall.subtitle &&
+                      incomingCall.subtitle.toLowerCase() !==
+                        incomingCall.caller.toLowerCase() && (
+                        <div className="truncate text-[11px] text-[#A1A6B3]">
+                          {incomingCall.subtitle}
+                        </div>
+                      )}
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      toggleExpand(true)
-                    }}
-                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
-                    title="Abrir panel completo"
-                  >
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      setCallPanel(false)
-                    }}
-                    className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
-                    title="Contraer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    dismissIncomingCall(12000)
+                  }}
+                  className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                  title="Ocultar aviso"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
 
-              {/* Discord Voice Participants Avatars */}
-              {hasDiscordAvatars && (
-                <div className="flex items-center gap-2 overflow-x-auto py-1">
-                  {discordVoice.participants.map((p) => (
-                    <div
-                      key={p.id}
-                      className="relative flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.05] py-0.5 pr-2.5 pl-0.5"
-                      title={p.username}
-                    >
-                      <img
-                        src={p.avatar_url}
-                        alt={p.username}
-                        className="h-6 w-6 rounded-full object-cover ring-1 ring-white/20"
-                      />
-                      <span className="max-w-[70px] truncate text-[10.5px] font-medium text-white/85">
-                        {p.username}
-                      </span>
-                      {p.deafened ? (
-                        <HeadphoneOff className="h-2.5 w-2.5 text-red-400" />
-                      ) : p.muted ? (
-                        <MicOff className="h-2.5 w-2.5 text-red-400" />
-                      ) : null}
-                    </div>
+              {/* Tactile Decline & Answer Controls */}
+              <div className="grid grid-cols-2 gap-2.5">
+                <motion.button
+                  whileTap={{ scale: 0.94 }}
+                  type="button"
+                  disabled={incomingCallBusy !== null}
+                  onClick={(e) => void handleRespondIncomingCall(e, 'decline')}
+                  className="flex h-10 cursor-pointer items-center justify-center gap-2 rounded-2xl border border-red-400/35 bg-red-500/20 text-xs font-semibold text-red-100 transition hover:bg-red-500/32 disabled:opacity-50"
+                >
+                  <PhoneOff className="h-4 w-4" />
+                  <span>{incomingCallBusy === 'decline' ? 'Colgando...' : 'Colgar'}</span>
+                </motion.button>
+
+                <motion.button
+                  whileHover={{ scale: 1.015 }}
+                  whileTap={{ scale: 0.94 }}
+                  type="button"
+                  disabled={incomingCallBusy !== null}
+                  onClick={(e) => void handleRespondIncomingCall(e, 'accept')}
+                  className="flex h-10 cursor-pointer items-center justify-center gap-2 rounded-2xl border border-[#34D399]/55 bg-[#34D399] text-xs font-semibold text-[#06140D] shadow-[0_6px_22px_rgba(52,211,153,0.34)] transition hover:bg-[#4AE3A8] disabled:opacity-50"
+                >
+                  {incomingCall.is_video ? (
+                    <Video className="h-4 w-4" />
+                  ) : (
+                    <Phone className="h-4 w-4" />
+                  )}
+                  <span>{incomingCallBusy === 'accept' ? 'Cogiendo...' : 'Coger'}</span>
+                </motion.button>
+              </div>
+            </div>
+          ) : showQuickPanel ? (
+            <div
+              onWheel={handleQuickWheel}
+              className="flex h-full w-full flex-col justify-between pt-3 pb-2.5"
+            >
+              <div className="relative min-h-0 flex-1 overflow-clip">
+                <motion.div
+                  drag={quickPages.length > 1 ? 'x' : false}
+                  dragConstraints={{ left: -(quickPages.length - 1) * QUICK_STRIDE, right: 0 }}
+                  dragElastic={0.18}
+                  dragMomentum={false}
+                  dragDirectionLock
+                  onDragStart={() => quickTrackX.stop()}
+                  onDragEnd={handleQuickDragEnd}
+                  style={{ x: quickTrackX, gap: QUICK_PAGE_GAP }}
+                  className={`flex h-full will-change-transform ${
+                    quickPages.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+                  }`}
+                >
+                  {quickPages.map((qid, idx) => (
+                    <QuickSlide key={qid} index={idx} trackX={quickTrackX}>
+                      {qid === 'call' ? (
+                        <div className="flex h-full w-full flex-col justify-between">
+                          {/* Top call info row */}
+                          <div className="flex items-center justify-between gap-2.5">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <div
+                                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[13px] border border-white/15 shadow-[0_6px_16px_rgba(0,0,0,0.35)]"
+                                style={{
+                                  backgroundColor: `${getAppAccent(callState.app)}24`,
+                                  color: getAppAccent(callState.app),
+                                }}
+                              >
+                                <AppBrandGlyph app={callState.app} className="h-[18px] w-[18px]" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-display truncate text-[13.5px] font-semibold tracking-tight text-white">
+                                    {discordVoice.channel_name || callState.app || 'Discord'}
+                                  </span>
+                                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#34D399]/30 bg-[#34D399]/14 px-2 py-0.5 font-mono-chip text-[10px] font-medium tabular-nums text-[#34D399]">
+                                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#34D399]" />
+                                    {formatCallDuration(callState.started_at_ms, now.getTime())}
+                                  </span>
+                                </div>
+                                <div className="mt-0.5 flex items-center gap-2 text-[10.5px] text-white/50">
+                                  <span>
+                                    {effectiveMicMuted ? 'Micro silenciado' : 'Micro activo'}
+                                  </span>
+                                  <span>·</span>
+                                  <span className="flex items-center gap-1">
+                                    {callState.camera_active ? (
+                                      <>
+                                        <Video className="h-2.5 w-2.5 text-[#34D399]" />
+                                        Cámara activa
+                                      </>
+                                    ) : (
+                                      <>
+                                        <VideoOff className="h-2.5 w-2.5 text-white/35" />
+                                        Sin cámara
+                                      </>
+                                    )}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  toggleExpand(true)
+                                }}
+                                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                title="Abrir panel completo"
+                              >
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setQuickPanel(false)
+                                }}
+                                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                title="Contraer"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Discord Voice Participants Avatars */}
+                          {hasDiscordAvatars && (
+                            <div className="nusa-scroll flex items-center gap-2 overflow-x-auto py-1">
+                              {discordVoice.participants.map((p) => (
+                                <div
+                                  key={p.id}
+                                  className="relative flex shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.06] py-0.5 pr-2.5 pl-0.5"
+                                  title={p.username}
+                                >
+                                  <img
+                                    src={p.avatar_url}
+                                    alt={p.username}
+                                    className="h-6 w-6 rounded-full object-cover ring-1 ring-white/20"
+                                  />
+                                  <span className="max-w-[72px] truncate text-[10.5px] font-medium text-white/85">
+                                    {p.username}
+                                  </span>
+                                  {p.deafened ? (
+                                    <HeadphoneOff className="h-2.5 w-2.5 text-red-400" />
+                                  ) : p.muted ? (
+                                    <MicOff className="h-2.5 w-2.5 text-red-400" />
+                                  ) : null}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Action Controls Row */}
+                          <div className="grid grid-cols-3 gap-2">
+                            <motion.button
+                              whileTap={{ scale: 0.94 }}
+                              type="button"
+                              onClick={(e) => void handleToggleMic(e)}
+                              className={`flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl border text-[11px] font-medium transition ${
+                                effectiveMicMuted
+                                  ? 'border-red-400/35 bg-red-500/20 text-red-200'
+                                  : 'border-white/12 bg-white/[0.07] text-white/90 hover:bg-white/14'
+                              }`}
+                            >
+                              {effectiveMicMuted ? (
+                                <MicOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Mic className="h-3.5 w-3.5" />
+                              )}
+                              <span>{effectiveMicMuted ? 'Activar' : 'Silenciar'}</span>
+                            </motion.button>
+
+                            <motion.button
+                              whileTap={{ scale: 0.94 }}
+                              type="button"
+                              onClick={(e) => void handleToggleDeafen(e)}
+                              className={`flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl border text-[11px] font-medium transition ${
+                                effectiveDeafened
+                                  ? 'border-red-400/35 bg-red-500/20 text-red-200'
+                                  : 'border-white/12 bg-white/[0.07] text-white/90 hover:bg-white/14'
+                              }`}
+                            >
+                              {effectiveDeafened ? (
+                                <HeadphoneOff className="h-3.5 w-3.5" />
+                              ) : (
+                                <Headphones className="h-3.5 w-3.5" />
+                              )}
+                              <span>{effectiveDeafened ? 'Oír' : 'Ensordecer'}</span>
+                            </motion.button>
+
+                            <motion.button
+                              whileTap={{ scale: 0.94 }}
+                              type="button"
+                              onClick={(e) => void handleFocusCall(e)}
+                              className="flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.07] text-[11px] font-medium text-white/90 transition hover:bg-white/14"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                              <span>Ir a {callState.app || 'Discord'}</span>
+                            </motion.button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="flex h-full w-full flex-col justify-between">
+                          {/* Header row */}
+                          <div className="flex items-center justify-between gap-2.5">
+                            <div className="flex min-w-0 items-center gap-3">
+                              <motion.div
+                                animate={{ scale: media.is_playing ? 1 : 0.93 }}
+                                transition={{ type: 'spring', stiffness: 320, damping: 18 }}
+                                className="flex h-12 w-12 shrink-0 items-center justify-center overflow-hidden rounded-[14px] border border-white/22 bg-black/45 shadow-[0_8px_22px_rgba(0,0,0,0.45)]"
+                              >
+                                {media.thumbnail ? (
+                                  <img
+                                    src={media.thumbnail}
+                                    alt={media.title}
+                                    className="h-full w-full object-cover"
+                                  />
+                                ) : (
+                                  <Disc3
+                                    className={`h-5 w-5 text-white/65 ${
+                                      media.is_playing ? 'animate-spin' : ''
+                                    }`}
+                                  />
+                                )}
+                              </motion.div>
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-display truncate text-[14.5px] font-semibold tracking-tight text-white">
+                                    {media.title || 'Sin título'}
+                                  </span>
+                                  {media.is_playing ? (
+                                    <div className="flex h-2.5 shrink-0 items-end gap-[2px]">
+                                      <span className="animate-eq-1 h-full w-[2px] origin-bottom rounded-full bg-[#34D399]" />
+                                      <span className="animate-eq-2 h-full w-[2px] origin-bottom rounded-full bg-[#34D399]/75" />
+                                      <span className="animate-eq-3 h-full w-[2px] origin-bottom rounded-full bg-[#34D399]" />
+                                    </div>
+                                  ) : (
+                                    <span className="font-mono-chip shrink-0 rounded-md border border-white/10 bg-white/[0.06] px-1.5 py-[1px] text-[9px] text-white/50">
+                                      Pausado
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 truncate text-[11.5px] text-white/60">
+                                  {media.artist || 'Artista desconocido'}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  toggleExpand(true, 'music')
+                                }}
+                                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                title="Abrir panel completo de música y letras"
+                              >
+                                <ChevronDown className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setQuickPanel(false)
+                                }}
+                                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                                title="Contraer"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* 2-line Optical Glass Synced Lyrics Stage + Interactive Scrubber */}
+                          <div className="space-y-1.5">
+                            {showMusicPanelLyric && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  toggleExpand(true, 'music')
+                                }}
+                                title="Ver letra completa"
+                                className="relative flex h-[64px] w-full cursor-pointer flex-col items-center justify-center overflow-hidden rounded-2xl border border-white/[0.1] bg-black/28 px-3.5 py-2 text-center shadow-[inset_0_1px_0_rgba(255,255,255,0.08)] backdrop-blur-md transition hover:border-white/20 hover:bg-black/36"
+                              >
+                                <AnimatePresence mode="wait" initial={false}>
+                                  <motion.div
+                                    key={`${lyricsState.activeIndex}-${lyricsState.currentLine ?? 'intro'}`}
+                                    initial={{ opacity: 0, y: 8, filter: 'blur(4px)' }}
+                                    animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+                                    exit={{ opacity: 0, y: -8, filter: 'blur(4px)' }}
+                                    transition={{ type: 'spring', stiffness: 320, damping: 24 }}
+                                    className="flex w-full flex-col items-center justify-center gap-0.5"
+                                  >
+                                    <span
+                                      className={`font-display line-clamp-2 w-full text-[13px] font-semibold leading-tight tracking-tight ${
+                                        lyricsState.currentLine
+                                          ? 'text-white drop-shadow-[0_0_12px_rgba(255,255,255,0.28)]'
+                                          : 'text-white/45'
+                                      }`}
+                                    >
+                                      {lyricsState.currentLine || '♪ ...'}
+                                    </span>
+                                    {previewNextLyric && (
+                                      <span className="w-full truncate text-[11px] font-normal text-white/42">
+                                        {previewNextLyric}
+                                      </span>
+                                    )}
+                                  </motion.div>
+                                </AnimatePresence>
+                              </button>
+                            )}
+
+                            <MediaScrubber
+                              positionSecs={smoothPos}
+                              durationSecs={media.duration_secs}
+                              onSeek={handleMediaSeek}
+                            />
+                          </div>
+
+                          {/* Tactile Transport Controls */}
+                          <div className="flex items-center justify-center gap-2.5">
+                            <motion.button
+                              whileTap={{ scale: 0.9 }}
+                              type="button"
+                              onClick={(e) => void handleMediaControl(e, 'previous')}
+                              className="flex h-9 w-11 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-white/[0.07] text-white/85 transition hover:bg-white/15 hover:text-white"
+                              title="Anterior"
+                            >
+                              <SkipBack className="h-4 w-4" />
+                            </motion.button>
+
+                            <motion.button
+                              whileHover={{ scale: 1.03 }}
+                              whileTap={{ scale: 0.93 }}
+                              type="button"
+                              onClick={(e) => void handleMediaControl(e, 'play_pause')}
+                              className={`flex h-9 max-w-[168px] flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-full border text-[11.5px] font-semibold transition ${
+                                media.is_playing
+                                  ? 'border-white/30 bg-white text-[#0B0C10] shadow-[0_4px_16px_rgba(255,255,255,0.24)] hover:bg-white/90'
+                                  : 'border-white/15 bg-white/[0.14] text-white hover:bg-white/22'
+                              }`}
+                            >
+                              {media.is_playing ? (
+                                <>
+                                  <Pause className="h-3.5 w-3.5 fill-current" />
+                                  <span>Pausar</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Play className="h-3.5 w-3.5 fill-current" />
+                                  <span>Reproducir</span>
+                                </>
+                              )}
+                            </motion.button>
+
+                            <motion.button
+                              whileTap={{ scale: 0.9 }}
+                              type="button"
+                              onClick={(e) => void handleMediaControl(e, 'next')}
+                              className="flex h-9 w-11 cursor-pointer items-center justify-center rounded-full border border-white/12 bg-white/[0.07] text-white/85 transition hover:bg-white/15 hover:text-white"
+                              title="Siguiente"
+                            >
+                              <SkipForward className="h-4 w-4" />
+                            </motion.button>
+                          </div>
+                        </div>
+                      )}
+                    </QuickSlide>
                   ))}
+                </motion.div>
+              </div>
+
+              {/* Quick Pagination Dots when both Call and Music are active */}
+              {quickPages.length > 1 && (
+                <div className="relative mt-2 flex h-3.5 items-center justify-center gap-2">
+                  <AnimatePresence>
+                    {hoveredQuickDot !== null && quickPages[hoveredQuickDot] && (
+                      <motion.div
+                        initial={{ opacity: 0, y: 4 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        exit={{ opacity: 0, y: 2 }}
+                        transition={{ duration: 0.12 }}
+                        className="pointer-events-none absolute -top-6 rounded-md border border-white/12 bg-black/75 px-2 py-0.5 font-mono-chip text-[9.5px] text-white/90 backdrop-blur-md"
+                      >
+                        {QUICK_LABELS[quickPages[hoveredQuickDot]]}
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
+
+                  {quickPages.map((qid, idx) => {
+                    const isActive = idx === quickIndex
+                    const isLiveInactive =
+                      !isActive && ((qid === 'call' && isCallActive) || (qid === 'music' && media.is_playing))
+                    return (
+                      <motion.button
+                        key={qid}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          goToQuickPage(idx)
+                        }}
+                        onMouseEnter={() => setHoveredQuickDot(idx)}
+                        onMouseLeave={() => setHoveredQuickDot(null)}
+                        animate={{
+                          width: isActive ? 22 : 6,
+                          backgroundColor: isActive
+                            ? 'rgba(255, 255, 255, 0.95)'
+                            : isLiveInactive
+                              ? 'rgba(52, 211, 153, 0.85)'
+                              : 'rgba(255, 255, 255, 0.25)',
+                        }}
+                        whileHover={{ scale: 1.25 }}
+                        whileTap={{ scale: 0.85 }}
+                        transition={{ type: 'spring', stiffness: 420, damping: 20 }}
+                        className="h-1.5 cursor-pointer rounded-full"
+                        aria-label={QUICK_LABELS[qid]}
+                      />
+                    )
+                  })}
                 </div>
               )}
-
-              {/* Action Controls Row */}
-              <div className="grid grid-cols-3 gap-2">
-                <motion.button
-                  whileTap={{ scale: 0.94 }}
-                  type="button"
-                  onClick={(e) => void handleToggleMic(e)}
-                  className={`flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl border text-[11px] font-medium transition ${
-                    effectiveMicMuted
-                      ? 'border-red-400/35 bg-red-500/20 text-red-200'
-                      : 'border-white/12 bg-white/[0.07] text-white/90 hover:bg-white/14'
-                  }`}
-                >
-                  {effectiveMicMuted ? (
-                    <MicOff className="h-3.5 w-3.5" />
-                  ) : (
-                    <Mic className="h-3.5 w-3.5" />
-                  )}
-                  <span>{effectiveMicMuted ? 'Activar' : 'Silenciar'}</span>
-                </motion.button>
-
-                <motion.button
-                  whileTap={{ scale: 0.94 }}
-                  type="button"
-                  onClick={(e) => void handleToggleDeafen(e)}
-                  className={`flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl border text-[11px] font-medium transition ${
-                    effectiveDeafened
-                      ? 'border-red-400/35 bg-red-500/20 text-red-200'
-                      : 'border-white/12 bg-white/[0.07] text-white/90 hover:bg-white/14'
-                  }`}
-                >
-                  {effectiveDeafened ? (
-                    <HeadphoneOff className="h-3.5 w-3.5" />
-                  ) : (
-                    <Headphones className="h-3.5 w-3.5" />
-                  )}
-                  <span>{effectiveDeafened ? 'Oír' : 'Ensordecer'}</span>
-                </motion.button>
-
-                <motion.button
-                  whileTap={{ scale: 0.94 }}
-                  type="button"
-                  onClick={(e) => void handleFocusCall(e)}
-                  className="flex h-9 cursor-pointer items-center justify-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.07] text-[11px] font-medium text-white/90 transition hover:bg-white/14"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                  <span>Ir a {callState.app || 'Discord'}</span>
-                </motion.button>
-              </div>
             </div>
           ) : showNotifBanner && activeNotif ? (
             <div className="relative flex h-full w-full items-center gap-3 py-2">
@@ -1334,21 +2584,104 @@ export function App() {
                 className="pointer-events-none absolute right-0 bottom-0 left-0 h-[2px] rounded-full bg-white/40"
               />
             </div>
+          ) : fileDragOver ? (
+            <div className="flex w-full items-center justify-center gap-2 text-[#34D399]">
+              <Upload className="h-3.5 w-3.5 animate-bounce" />
+              <span className="font-display text-xs font-semibold tracking-tight">
+                Suelta para guardar en Zenith
+              </span>
+            </div>
+          ) : shelfToast ? (
+            <div className="flex w-full items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2 text-[#34D399]">
+                <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                <span className="font-display truncate text-xs font-semibold text-white">
+                  {shelfToast}
+                </span>
+              </div>
+              <span className="font-mono-chip shrink-0 text-[10px] text-[#34D399]">Abrir</span>
+            </div>
           ) : (
             <>
               <div className="flex shrink-0 items-center gap-2">
-                {media.has_session && media.thumbnail ? (
-                  <img
-                    src={media.thumbnail}
-                    alt=""
-                    className="h-5 w-5 shrink-0 rounded-[6px] object-cover ring-1 ring-white/25"
-                  />
+                {showMusicInPill && media.thumbnail ? (
+                  <div className="relative h-5 w-5 shrink-0">
+                    <img
+                      src={media.thumbnail}
+                      alt=""
+                      className="h-5 w-5 rounded-[6px] object-cover ring-1 ring-white/25"
+                    />
+                    {doNotDisturb && (
+                      <span
+                        title="No molestar activo"
+                        className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full bg-[#F87171] ring-1 ring-[#0B0C10] shadow-[0_0_6px_rgba(248,113,113,0.9)]"
+                      />
+                    )}
+                  </div>
                 ) : (
-                  <span className="h-1.5 w-1.5 rounded-full bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.85)]" />
+                  <span
+                    title={doNotDisturb ? 'No molestar activo' : undefined}
+                    className={`h-1.5 w-1.5 rounded-full transition-colors ${
+                      doNotDisturb
+                        ? 'bg-[#F87171] shadow-[0_0_8px_rgba(248,113,113,0.85)]'
+                        : 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.85)]'
+                    }`}
+                  />
                 )}
                 <span className="font-display text-xs font-semibold tabular-nums tracking-tight text-white">
                   {shortTime}
                 </span>
+
+                {showTimerChip && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      toggleExpand(true, 'timers')
+                    }}
+                    title={`${timer.label} · Abrir temporizadores`}
+                    className={`flex cursor-pointer items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                      timer.status === 'finished'
+                        ? 'animate-pulse border-red-400/45 bg-red-500/22 text-red-200 hover:bg-red-500/32'
+                        : timer.status === 'paused'
+                          ? 'border-amber-400/35 bg-amber-500/16 text-amber-200 hover:bg-amber-500/26'
+                          : 'border-[#34D399]/35 bg-[#34D399]/16 text-[#34D399] hover:bg-[#34D399]/28'
+                    }`}
+                  >
+                    <Timer className="h-2.5 w-2.5 shrink-0" />
+                    <span className="font-mono-chip tabular-nums">
+                      {formatCountdown(timer.remainingMs)}
+                    </span>
+                  </button>
+                )}
+
+                {showCompactCallChip && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setQuickPanel(true, 'call')
+                    }}
+                    title={`Llamada activa (${callState.app || 'Discord'}) · Abrir controles`}
+                    className="flex cursor-pointer items-center gap-1 rounded-full border border-[#34D399]/35 bg-[#34D399]/16 px-1.5 py-0.5 text-[10px] font-medium text-[#34D399] transition hover:bg-[#34D399]/28"
+                  >
+                    <Phone className="h-2.5 w-2.5 shrink-0" />
+                  </button>
+                )}
+
+                {showCompactMusicChip && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setQuickPanel(true, 'music')
+                    }}
+                    title={`${media.title || 'Música'} · Abrir controles de música`}
+                    className="flex cursor-pointer items-center gap-1 rounded-full border border-white/20 bg-white/[0.08] px-1.5 py-0.5 text-[10px] font-medium text-white/85 transition hover:bg-white/18 hover:text-white"
+                  >
+                    <Music2 className="h-2.5 w-2.5 shrink-0" />
+                  </button>
+                )}
 
                 {showHudWeather && weather && (
                   <span
@@ -1371,7 +2704,7 @@ export function App() {
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      toggleExpand(true, 4)
+                      toggleExpand(true, 'notifications')
                     }}
                     title={`${unreadNotifCount} ${unreadNotifCount === 1 ? 'notificación sin leer' : 'notificaciones sin leer'}`}
                     className="flex cursor-pointer items-center gap-1 rounded-full border border-[#34D399]/30 bg-[#34D399]/14 px-1.5 py-0.5 text-[10px] font-medium text-[#34D399] transition hover:bg-[#34D399]/24"
@@ -1410,7 +2743,7 @@ export function App() {
                 )}
               </div>
 
-              {isCallActive ? (
+              {showCallInPill ? (
                 <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
                   {hasDiscordAvatars ? (
                     <div className="flex items-center">
@@ -1452,7 +2785,7 @@ export function App() {
                 <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
                   <Sparkles className="h-3 w-3 animate-pulse text-[#34D399]" />
                   <span className="truncate text-[11px] font-medium text-white/85">
-                    Antigravity respondiendo...
+                    {agyStatus ?? 'Antigravity respondiendo...'}
                   </span>
                 </div>
               ) : upcomingEvent ? (
@@ -1490,7 +2823,7 @@ export function App() {
                     <span className="animate-eq-3 h-full w-[2px] origin-bottom rounded-full bg-white/85" />
                   </div>
                 </div>
-              ) : media.has_session ? (
+              ) : showMusicInPill ? (
                 <div className="flex min-w-0 flex-1 items-center justify-end gap-2">
                   <span className="truncate text-[11.5px] font-medium text-white/85">
                     {media.title}
@@ -1511,6 +2844,15 @@ export function App() {
                   <span className="font-display tracking-tight">Zenith</span>
                 </div>
               )}
+              {hoverExpandCharging && (
+                <motion.div
+                  initial={{ scaleX: 0 }}
+                  animate={{ scaleX: 1 }}
+                  transition={{ duration: 0.5, ease: 'linear' }}
+                  style={{ transformOrigin: 'center' }}
+                  className="pointer-events-none absolute right-5 bottom-0 left-5 h-[1.5px] rounded-full bg-white/45"
+                />
+              )}
             </>
           )}
         </motion.div>
@@ -1528,150 +2870,219 @@ export function App() {
             pointerEvents: expanded ? 'auto' : 'none',
             display: carouselVisible ? 'flex' : 'none',
           }}
-          className="absolute top-0 z-10 flex-col px-4 pt-4 pb-2.5"
+          className="absolute top-0 z-10 flex-col px-4 pt-3 pb-3"
         >
+          {/* Windows 11 Fluent 2 Top Tab Bar */}
+          <div className="mb-2.5 flex items-center justify-between gap-1 border-b border-white/[0.08] pb-2">
+            <div className="flex min-w-0 items-center gap-0.5">
+              {visiblePages.map((p, idx) => {
+                const isActive = idx === pageIndex
+                const isMusicLive =
+                  settings.showMusicHud && p.id === 'music' && media.is_playing && !isActive
+                const hasUnreadNotifs =
+                  p.id === 'notifications' && unreadNotifCount > 0 && !isActive
+                const isTimerFinished =
+                  p.id === 'timers' && timer.status === 'finished' && !isActive
+                const isTimerLive =
+                  p.id === 'timers' &&
+                  (timer.status === 'running' || timer.status === 'paused') &&
+                  !isActive
+                const badgeCount =
+                  p.id === 'shelf' && shelfItems.length > 0
+                    ? shelfItems.length
+                    : p.id === 'notifications' && unreadNotifCount > 0
+                      ? unreadNotifCount
+                      : null
+
+                return (
+                  <motion.button
+                    key={p.id}
+                    type="button"
+                    whileTap={{ scale: 0.96 }}
+                    onClick={() => goToPage(idx)}
+                    title={p.label}
+                    aria-label={p.label}
+                    className={`relative flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
+                      isActive
+                        ? 'bg-white/[0.08] text-white'
+                        : 'text-[#a1a8b5] hover:bg-white/[0.05] hover:text-white/90'
+                    }`}
+                  >
+                    <span
+                      style={isActive ? { color: 'var(--win-accent-light)' } : undefined}
+                      className="flex items-center"
+                    >
+                      {renderPageTabIcon(p.id)}
+                    </span>
+                    <span>{p.shortLabel}</span>
+                    {badgeCount !== null && (
+                      <span className="rounded-full bg-white/[0.1] px-1 text-[9.5px] font-semibold tabular-nums text-white/75">
+                        {badgeCount}
+                      </span>
+                    )}
+                    {(isMusicLive || hasUnreadNotifs || isTimerLive || isTimerFinished) && (
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          isTimerFinished ? 'bg-rose-400' : 'bg-emerald-400'
+                        }`}
+                      />
+                    )}
+                    {isActive && (
+                      <motion.span
+                        layoutId="zenith-active-tab-pill"
+                        transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                        style={{ backgroundColor: 'var(--win-accent-light)' }}
+                        className="absolute right-2.5 bottom-0 left-2.5 h-[2px] rounded-full"
+                      />
+                    )}
+                  </motion.button>
+                )
+              })}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-0.5">
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.08, rotate: 35 }}
+                whileTap={{ scale: 0.9 }}
+                onClick={() => setSettingsOpen(true)}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[#a1a8b5] transition hover:bg-white/[0.08] hover:text-white"
+                title="Ajustes"
+                aria-label="Ajustes"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </motion.button>
+              <motion.button
+                type="button"
+                whileHover={{ scale: 1.08 }}
+                whileTap={{ scale: 0.9 }}
+                onClick={() => toggleExpand(false)}
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-[#a1a8b5] transition hover:bg-white/[0.08] hover:text-white"
+                title="Contraer (Esc)"
+                aria-label="Contraer"
+              >
+                <ChevronUp className="h-3.5 w-3.5" />
+              </motion.button>
+            </div>
+          </div>
+
           {/* Continuous Horizontal Track with Live 3D Depth Parallax */}
           <div className="relative min-h-0 flex-1 overflow-clip">
             <motion.div
-              drag="x"
-              dragConstraints={{ left: -(PAGES.length - 1) * STRIDE, right: 0 }}
+              drag={visiblePages.length > 1 ? 'x' : false}
+              dragConstraints={{ left: -(visiblePages.length - 1) * STRIDE, right: 0 }}
               dragElastic={0.18}
               dragMomentum={false}
               dragDirectionLock
               onDragStart={() => trackX.stop()}
               onDragEnd={handleDragEnd}
               style={{ x: trackX, gap: PAGE_GAP }}
-              className="flex h-full cursor-grab will-change-transform active:cursor-grabbing"
+              className={`flex h-full will-change-transform ${
+                visiblePages.length > 1 ? 'cursor-grab active:cursor-grabbing' : ''
+              }`}
             >
-              <PageSlide index={0} trackX={trackX}>
-                <ClockCalendarTab
-                  now={now}
-                  use24Hour={settings.use24Hour}
-                  showSeconds={settings.showSeconds}
-                  events={calendarState.events}
-                  hasLinkedCalendars={settings.calendars.length > 0}
-                />
-              </PageSlide>
-              <PageSlide index={1} trackX={trackX}>
-                <MusicLyricsTab
-                  media={media}
-                  smoothPos={smoothPos}
-                  lyrics={lyricsState.lyrics}
-                  syncedLines={lyricsState.syncedLines}
-                  activeIndex={lyricsState.activeIndex}
-                  loadingLyrics={lyricsState.loading}
-                  offsetSecs={lyricsState.offsetSecs}
-                  setOffsetSecs={lyricsState.setOffsetSecs}
-                  onReloadLyrics={() => void lyricsState.reload()}
-                  isActiveView={expanded && pageIndex === 1}
-                />
-              </PageSlide>
-              <PageSlide index={2} trackX={trackX}>
-                <AntigravityChatTab
-                  model={settings.agyModel}
-                  onStreamingChange={setAgyStreaming}
-                  onCaptureGuard={(c) => {
-                    captureGuardRef.current = c
-                  }}
-                />
-              </PageSlide>
-              <PageSlide index={3} trackX={trackX}>
-                <SystemWeatherTab
-                  weather={weather}
-                  weatherLoading={weatherLoading}
-                  weatherError={weatherError}
-                  onRefreshWeather={() => void loadWeather()}
-                  isActiveView={expanded && pageIndex === 3}
-                />
-              </PageSlide>
-              <PageSlide index={4} trackX={trackX}>
-                <NotificationsTab
-                  notifications={notifHistory}
-                  now={now}
-                  loading={notifHistoryLoading}
-                  enabled={settings.showNotifications}
-                  onRefresh={() => void loadNotificationHistory()}
-                  onOpenApp={(item) => {
-                    toggleExpand(false)
-                    void invoke('open_notification_app', {
-                      appName: item.app,
-                      appId: item.app_id ?? null,
-                    }).catch(() => {})
-                  }}
-                  onDismiss={handleDismissHistoryItem}
-                  onClearAll={handleClearHistory}
-                />
-              </PageSlide>
+              {visiblePages.map((p, idx) => (
+                <PageSlide key={p.id} index={idx} trackX={trackX}>
+                  {p.id === 'clock' ? (
+                    <ClockCalendarTab
+                      now={now}
+                      use24Hour={settings.use24Hour}
+                      showSeconds={settings.showSeconds}
+                      events={calendarState.events}
+                      hasLinkedCalendars={settings.calendars.length > 0}
+                    />
+                  ) : p.id === 'shelf' ? (
+                    <ShelfTab
+                      items={shelfItems}
+                      fileDragOver={fileDragOver}
+                      onAddPaths={handleAddShelfPaths}
+                      onRemove={handleRemoveShelfItem}
+                      onClearAll={handleClearShelfItems}
+                      onOpenItem={handleOpenShelfItem}
+                      onRevealItem={handleRevealShelfItem}
+                      onRefresh={() => void loadShelfItems()}
+                      onPickerGuard={(open) => {
+                        captureGuardRef.current = open
+                      }}
+                      onOutboundDragChange={(active, result) => {
+                        outboundDragRef.current = active
+                        captureGuardRef.current = active
+                        setOutboundDragging(active)
+                        if (active) {
+                          setFileDragOver(false)
+                        } else if (result === 'dropped' && settings.closeOnOutsideClick) {
+                          toggleExpand(false)
+                        }
+                      }}
+                    />
+                  ) : p.id === 'timers' ? (
+                    <TimersTab timer={timer} />
+                  ) : p.id === 'music' ? (
+                    <MusicLyricsTab
+                      media={media}
+                      smoothPos={smoothPos}
+                      lyrics={lyricsState.lyrics}
+                      syncedLines={lyricsState.syncedLines}
+                      activeIndex={lyricsState.activeIndex}
+                      loadingLyrics={lyricsState.loading}
+                      offsetSecs={lyricsState.offsetSecs}
+                      setOffsetSecs={lyricsState.setOffsetSecs}
+                      onReloadLyrics={() => void lyricsState.reload()}
+                      onSeek={handleMediaSeek}
+                      isActiveView={expanded && activePageId === 'music'}
+                    />
+                  ) : p.id === 'chat' ? (
+                    <AntigravityChatTab
+                      model={settings.agyModel}
+                      mediaSummary={
+                        media.has_session
+                          ? `${media.title}${media.artist ? ` — ${media.artist}` : ''} (${
+                              media.is_playing ? 'reproduciendo' : 'en pausa'
+                            })`
+                          : undefined
+                      }
+                      timerSummary={
+                        timer.status !== 'idle'
+                          ? `${timer.label}: ${formatCountdown(timer.remainingMs)} (${timer.status})`
+                          : undefined
+                      }
+                      isActiveView={expanded && activePageId === 'chat'}
+                      onStreamingChange={setAgyStreaming}
+                      onStatusChange={setAgyStatus}
+                      onTimerAction={handleAgyTimerAction}
+                      onCaptureGuard={(c) => {
+                        captureGuardRef.current = c
+                      }}
+                    />
+                  ) : p.id === 'system' ? (
+                    <SystemWeatherTab
+                      weather={weather}
+                      weatherLoading={weatherLoading}
+                      weatherError={weatherError}
+                      onRefreshWeather={() => void loadWeather()}
+                      isActiveView={expanded && activePageId === 'system'}
+                    />
+                  ) : (
+                    <NotificationsTab
+                      notifications={notifHistory}
+                      now={now}
+                      loading={notifHistoryLoading}
+                      enabled={settings.showNotifications}
+                      onRefresh={() => void loadNotificationHistory()}
+                      onOpenApp={(item) => {
+                        toggleExpand(false)
+                        void invoke('open_notification_app', {
+                          appName: item.app,
+                          appId: item.app_id ?? null,
+                        }).catch(() => {})
+                      }}
+                      onDismiss={handleDismissHistoryItem}
+                      onClearAll={handleClearHistory}
+                    />
+                  )}
+                </PageSlide>
+              ))}
             </motion.div>
-          </div>
-
-          {/* Zero-Chrome Bottom Strip: Settings (left) · 3 Dots (center) · Collapse (right) */}
-          <div className="relative mt-2.5 flex h-6 items-center justify-center">
-            <motion.button
-              whileHover={{ scale: 1.12, rotate: 45 }}
-              whileTap={{ scale: 0.86 }}
-              onClick={() => setSettingsOpen(true)}
-              className="absolute left-0 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/30 opacity-60 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
-              title="Ajustes"
-              aria-label="Ajustes"
-            >
-              <Settings className="h-3.5 w-3.5" />
-            </motion.button>
-
-            <AnimatePresence>
-              {hoveredDot !== null && (
-                <motion.div
-                  initial={{ opacity: 0, y: 4 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: 2 }}
-                  transition={{ duration: 0.12 }}
-                  className="pointer-events-none absolute -top-6 rounded-md border border-white/12 bg-black/70 px-2 py-0.5 font-mono-chip text-[10px] text-white/85 backdrop-blur-md"
-                >
-                  {PAGES[hoveredDot].label}
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            <div className="flex items-center gap-2">
-              {PAGES.map((p, idx) => {
-                const isActive = idx === pageIndex
-                const isMusicLive = p.id === 'music' && media.is_playing && !isActive
-                const hasUnreadNotifs =
-                  p.id === 'notifications' && unreadNotifCount > 0 && !isActive
-                return (
-                  <motion.button
-                    key={p.id}
-                    onClick={() => goToPage(idx)}
-                    onMouseEnter={() => setHoveredDot(idx)}
-                    onMouseLeave={() => setHoveredDot(null)}
-                    animate={{
-                      width: isActive ? 26 : 6,
-                      backgroundColor: isActive
-                        ? 'rgba(255, 255, 255, 0.95)'
-                        : isMusicLive || hasUnreadNotifs
-                          ? 'rgba(52, 211, 153, 0.85)'
-                          : 'rgba(255, 255, 255, 0.25)',
-                    }}
-                    whileHover={{ scale: 1.25 }}
-                    whileTap={{ scale: 0.85 }}
-                    transition={{ type: 'spring', stiffness: 420, damping: 20 }}
-                    className="h-1.5 cursor-pointer rounded-full"
-                    aria-label={p.label}
-                  />
-                )
-              })}
-            </div>
-
-            <motion.button
-              whileHover={{ scale: 1.15 }}
-              whileTap={{ scale: 0.85 }}
-              onClick={() => toggleExpand(false)}
-              className="absolute right-0 flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-white/30 opacity-60 transition hover:bg-white/10 hover:text-white group-hover:opacity-100"
-              title="Contraer (Esc)"
-              aria-label="Contraer"
-            >
-              <ChevronUp className="h-3.5 w-3.5" />
-            </motion.button>
           </div>
 
           {/* Settings Overlay */}
@@ -1695,6 +3106,12 @@ export function App() {
                     void invoke('trigger_test_notification').catch(() => {})
                   }, 380)
                 }}
+                onTestIncomingCall={() => {
+                  toggleExpand(false)
+                  window.setTimeout(() => {
+                    void invoke('trigger_test_incoming_call').catch(() => {})
+                  }, 380)
+                }}
                 discordRpcConnected={discordVoice.connected}
                 discordRpcUser={discordRpcUser}
                 discordRpcConnecting={discordRpcConnecting}
@@ -1704,6 +3121,20 @@ export function App() {
               />
             )}
           </AnimatePresence>
+
+          {expanded && fileDragOver && (
+            <div className="pointer-events-none absolute inset-2 z-30 flex flex-col items-center justify-center gap-2 rounded-[26px] border-2 border-dashed border-[#34D399]/70 bg-[#0B0C10]/78 backdrop-blur-md">
+              <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-[#34D399]/40 bg-[#34D399]/18 text-[#34D399]">
+                <Upload className="h-5 w-5 animate-bounce" />
+              </div>
+              <div className="font-display text-sm font-semibold text-white">
+                Suelta para guardar en Archivos
+              </div>
+              <div className="text-[11px] text-[#A1A6B3]">
+                Carpetas o archivos listos para abrir con un clic
+              </div>
+            </div>
+          )}
         </motion.div>
       </motion.div>
     </div>

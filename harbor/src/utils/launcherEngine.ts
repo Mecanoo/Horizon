@@ -1,3 +1,5 @@
+import { readPersistentItem, writePersistentItem } from './persistentStore'
+
 const FRECENCY_KEY = 'freedock.frecency.v1'
 
 interface FrecencyEntry {
@@ -11,42 +13,29 @@ let memFrecency: FrecencyMap | null = null
 
 function loadFrecency(): FrecencyMap {
   if (memFrecency) return memFrecency
-  try {
-    const raw = localStorage.getItem(FRECENCY_KEY)
-    if (!raw) {
-      memFrecency = {}
-      return memFrecency
-    }
-    const parsed = JSON.parse(raw) as unknown
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      memFrecency = parsed as FrecencyMap
-      return memFrecency
-    }
-  } catch {
-    // Ignore corrupt storage
+  const parsed = readPersistentItem<unknown>(FRECENCY_KEY)
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    memFrecency = parsed as FrecencyMap
+    return memFrecency
   }
   memFrecency = {}
   return memFrecency
 }
 
 function saveFrecency(map: FrecencyMap) {
-  try {
-    // Keep top 160 entries by recency/count so storage stays tiny
-    const entries = Object.entries(map)
-    if (entries.length > 160) {
-      entries.sort((a, b) => b[1].lastUsed - a[1].lastUsed)
-      const trimmed: FrecencyMap = {}
-      for (const [k, v] of entries.slice(0, 160)) {
-        trimmed[k] = v
-      }
-      memFrecency = trimmed
-      localStorage.setItem(FRECENCY_KEY, JSON.stringify(trimmed))
-      return
+  // Keep top 160 entries by recency/count so storage stays tiny
+  const entries = Object.entries(map)
+  if (entries.length > 160) {
+    entries.sort((a, b) => b[1].lastUsed - a[1].lastUsed)
+    const trimmed: FrecencyMap = {}
+    for (const [k, v] of entries.slice(0, 160)) {
+      trimmed[k] = v
     }
-    localStorage.setItem(FRECENCY_KEY, JSON.stringify(map))
-  } catch {
-    // Ignore quota errors
+    memFrecency = trimmed
+    writePersistentItem(FRECENCY_KEY, trimmed)
+    return
   }
+  writePersistentItem(FRECENCY_KEY, map)
 }
 
 export function recordAppLaunch(key: string) {
@@ -302,6 +291,16 @@ export function parseWebTarget(raw: string): WebTarget | null {
       prompt: q,
       label: `Preguntar a Antigravity: «${q}»`,
       sublabel: 'Chat rápido con agy',
+    }
+  }
+
+  // Natural questions ending in '?' jump directly to Agy
+  if (trimmed.endsWith('?') && trimmed.length >= 4) {
+    return {
+      kind: 'agy',
+      prompt: trimmed,
+      label: `Preguntar a Antigravity: «${trimmed}»`,
+      sublabel: 'Enter o Tab para preguntar a agy',
     }
   }
 

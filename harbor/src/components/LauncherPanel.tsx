@@ -27,7 +27,6 @@ import {
   Sparkles,
   Trash2,
   X,
-  Zap,
 } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { AgyQuickChat } from './AgyQuickChat'
@@ -46,6 +45,24 @@ import {
   recordAppLaunch,
   type WebTarget,
 } from '../utils/launcherEngine'
+import { readPersistentItem, writePersistentItem } from '../utils/persistentStore'
+
+interface PhoneAppItem {
+  package_id: string
+  name: string
+  device_id: string
+  launch_uri: string
+  icon_data_url: string | null
+}
+
+const PHONE_PINNED_STORAGE_KEY = 'harbor.phonePinnedPackages.v2'
+let cachedPhoneApps: PhoneAppItem[] | null = null
+
+function loadPinnedPhonePackages(): string[] | null {
+  const saved = readPersistentItem<unknown>(PHONE_PINNED_STORAGE_KEY)
+  if (!Array.isArray(saved)) return null
+  return saved.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+}
 
 interface Props {
   openWindows: WindowItem[]
@@ -55,6 +72,7 @@ interface Props {
   onPinApp: (app: PinnedApp) => void
   onUnpinApp: (id: string) => void
   onClose: () => void
+  onCaptureGuard?: (capturing: boolean) => void
 }
 
 export function PhoneLinkCard({
@@ -66,11 +84,80 @@ export function PhoneLinkCard({
   jellyPreset: JellyPreset
   onClose: () => void
 }) {
+  const [phoneApps, setPhoneApps] = useState<PhoneAppItem[]>(() => cachedPhoneApps ?? [])
+  const [pinnedPkgs, setPinnedPkgs] = useState<string[] | null>(loadPinnedPhonePackages)
+  const [editingApps, setEditingApps] = useState(false)
+  const [pickerQuery, setPickerQuery] = useState('')
+
+  useEffect(() => {
+    let active = true
+    void invoke<PhoneAppItem[]>('get_phone_link_apps')
+      .then((list) => {
+        if (!active || !Array.isArray(list)) return
+        cachedPhoneApps = list
+        setPhoneApps(list)
+        setPinnedPkgs((prev) => {
+          if (prev !== null) return prev
+          // First-time default: pick up to 8 real apps that have cached icons (or first 8)
+          const withIcons = list.filter((a) => Boolean(a.icon_data_url))
+          const defaults = (withIcons.length > 0 ? withIcons : list)
+            .slice(0, 8)
+            .map((a) => a.package_id)
+          writePersistentItem(PHONE_PINNED_STORAGE_KEY, defaults)
+          return defaults
+        })
+      })
+      .catch(() => { })
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const savePinnedPkgs = (next: string[]) => {
+    setPinnedPkgs(next)
+    writePersistentItem(PHONE_PINNED_STORAGE_KEY, next)
+  }
+
   const openPhoneUri = (uri: string | null | undefined) => {
     if (!uri) return
     void invoke('open_phone_link_uri', { uri }).catch(() => { })
     onClose()
   }
+
+  const togglePinPkg = (packageId: string) => {
+    const current = pinnedPkgs ?? []
+    if (current.includes(packageId)) {
+      savePinnedPkgs(current.filter((p) => p !== packageId))
+    } else {
+      savePinnedPkgs([...current, packageId])
+    }
+  }
+
+  const phoneAppsByPkg = useMemo(() => {
+    const map = new Map<string, PhoneAppItem>()
+    for (const app of phoneApps) {
+      map.set(app.package_id, app)
+    }
+    return map
+  }, [phoneApps])
+
+  const pinnedMobileApps = useMemo(() => {
+    const list = pinnedPkgs ?? []
+    return list
+      .map((pkg) => phoneAppsByPkg.get(pkg))
+      .filter((item): item is PhoneAppItem => Boolean(item))
+  }, [pinnedPkgs, phoneAppsByPkg])
+
+  const pickerFiltered = useMemo(() => {
+    const q = pickerQuery.trim().toLowerCase()
+    const base = q
+      ? phoneApps.filter(
+          (a) =>
+            a.name.toLowerCase().includes(q) || a.package_id.toLowerCase().includes(q),
+        )
+      : phoneApps
+    return base.slice(0, 40)
+  }, [phoneApps, pickerQuery])
 
   const pct = phoneLink.battery_percent
   const isCharging = phoneLink.charging
@@ -80,7 +167,7 @@ export function PhoneLinkCard({
     pct === null
       ? 'rgba(255,255,255,0.4)'
       : isCharging || isFull
-        ? '#34D399'
+        ? '#6CCB5F'
         : pct <= 15
           ? '#F87171'
           : pct <= 30
@@ -113,170 +200,241 @@ export function PhoneLinkCard({
       }}
       style={{ transformOrigin: 'bottom left' }}
       onClick={(e) => e.stopPropagation()}
-      className="optical-glass-island relative flex h-[376px] w-[224px] shrink-0 flex-col justify-between overflow-hidden rounded-[26px] p-3.5 text-white"
+      className="optical-glass-island relative flex h-[376px] w-[256px] shrink-0 flex-col gap-2.5 overflow-hidden rounded-[22px] p-3.5 text-white"
     >
       <div className="glass-grain" />
 
-      {/* Header & Live Phone Preview */}
-      <div className="relative z-10 flex flex-col items-center pt-0.5 text-center">
-        <motion.button
-          type="button"
-          whileHover={{ scale: 1.06, y: -2 }}
-          whileTap={{ scale: 0.95 }}
-          onClick={() => openPhoneUri(phoneLink.screen_url ?? phoneLink.app_url)}
-          title="Abrir la pantalla del teléfono"
-          className="group relative mb-2 flex h-[70px] w-[48px] cursor-pointer items-center justify-center"
-        >
-          {phoneLink.wallpaper_image || phoneLink.frame_image ? (
-            <>
-              {phoneLink.wallpaper_image && (
-                <img
-                  src={phoneLink.wallpaper_image}
-                  alt=""
-                  className="absolute h-[64px] w-[38px] rounded-[5px] object-cover opacity-95 transition group-hover:brightness-110"
-                />
+      {/* Compact Fluent 2 Phone Card */}
+      <div className="optical-surface relative z-10 rounded-xl p-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <motion.button
+              type="button"
+              whileHover={{ scale: 1.05 }}
+              whileTap={{ scale: 0.95 }}
+              onClick={() => openPhoneUri(phoneLink.screen_url ?? phoneLink.app_url)}
+              title="Abrir la pantalla del teléfono"
+              className="group relative flex h-10 w-7 shrink-0 cursor-pointer items-center justify-center"
+            >
+              {phoneLink.wallpaper_image || phoneLink.frame_image ? (
+                <>
+                  {phoneLink.wallpaper_image && (
+                    <img
+                      src={phoneLink.wallpaper_image}
+                      alt=""
+                      className="absolute h-9 w-[22px] rounded-[3px] object-cover opacity-95 transition group-hover:brightness-110"
+                    />
+                  )}
+                  {phoneLink.frame_image && (
+                    <img
+                      src={phoneLink.frame_image}
+                      alt={phoneLink.device_name}
+                      className="relative z-10 h-10 w-6 object-contain drop-shadow-[0_4px_10px_rgba(0,0,0,0.6)]"
+                    />
+                  )}
+                </>
+              ) : (
+                <div className="flex h-9 w-6 items-center justify-center rounded-md border border-white/15 bg-white/[0.06]">
+                  <Smartphone className="h-3.5 w-3.5 text-white/80" />
+                </div>
               )}
-              {phoneLink.frame_image && (
-                <img
-                  src={phoneLink.frame_image}
-                  alt={phoneLink.device_name}
-                  className="relative z-10 h-[70px] w-[42px] object-contain drop-shadow-[0_8px_18px_rgba(0,0,0,0.6)]"
+            </motion.button>
+
+            <div className="min-w-0">
+              <div className="font-display truncate text-[12.5px] font-semibold tracking-tight text-white">
+                {phoneLink.device_name}
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-[#a1a8b5]">
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    phoneLink.connected ? 'bg-[#6CCB5F]' : 'bg-white/30'
+                  }`}
                 />
-              )}
-            </>
-          ) : (
-            <div className="optical-surface flex h-14 w-10 items-center justify-center rounded-xl">
-              <Smartphone className="h-6 w-6 text-white/80" />
-            </div>
-          )}
-        </motion.button>
-
-        <div className="font-display w-full truncate text-[13px] font-semibold tracking-tight text-white">
-          {phoneLink.device_name}
-        </div>
-
-        {/* Minimalist inline status + glanceable optical battery cell */}
-        <div className="mt-1.5 flex items-center justify-center gap-2 text-[10.5px]">
-          <span className="flex items-center gap-1 text-white/55">
-            <span
-              className={`h-1.5 w-1.5 rounded-full ${phoneLink.connected
-                ? 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.85)]'
-                : 'bg-white/30'
-                }`}
-            />
-            <span>{phoneLink.connected ? 'Conectado' : 'Sin conexión'}</span>
-          </span>
-
-          {pct !== null && (
-            <>
-              <span className="text-white/20">·</span>
-              <span
-                title={
-                  isCharging
-                    ? `Cargando · ${pct}%`
-                    : isFull
-                      ? `Batería llena · ${pct}%`
-                      : isLow
-                        ? `Batería baja · ${pct}%`
-                        : `Batería · ${pct}%`
-                }
-                className={`flex items-center gap-1.5 ${isLow ? 'animate-pulse' : ''}`}
-              >
-                <span className="flex items-center">
+                {pct !== null ? (
                   <span
-                    className="relative flex h-[12px] w-[24px] items-center rounded-[3.5px] border p-[1.5px]"
+                    className={`font-mono-chip tabular-nums ${isLow ? 'animate-pulse' : ''}`}
                     style={{
-                      borderColor:
-                        isCharging || isFull || pct <= 30
-                          ? `${batteryFill}99`
-                          : 'rgba(255,255,255,0.38)',
+                      color:
+                        isCharging || isFull || pct <= 30 ? batteryFill : '#a1a8b5',
                     }}
                   >
-                    <span
-                      className="h-full rounded-[1.5px] transition-all duration-300"
-                      style={{
-                        width: `${Math.max(8, pct)}%`,
-                        backgroundColor: batteryFill,
-                        boxShadow:
-                          isCharging || isFull || pct <= 30 ? `0 0 8px ${batteryFill}85` : 'none',
-                      }}
-                    />
-                    {isCharging && (
-                      <Zap className="pointer-events-none absolute top-1/2 left-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 fill-white text-[#0B0C10] drop-shadow-[0_0_2px_rgba(0,0,0,0.9)]" />
-                    )}
+                    {pct}%{isCharging ? ' ⚡' : ''}
                   </span>
-                  <span
-                    className="ml-[1px] h-[5px] w-[1.5px] rounded-r-full"
-                    style={{
-                      backgroundColor:
-                        isCharging || isFull || pct <= 30
-                          ? `${batteryFill}99`
-                          : 'rgba(255,255,255,0.38)',
-                    }}
-                  />
-                </span>
-                <span
-                  className="font-mono-chip text-[10.5px] font-medium tabular-nums"
-                  style={{
-                    color:
-                      isCharging || isFull || pct <= 30 ? batteryFill : 'rgba(255,255,255,0.75)',
-                  }}
-                >
-                  {pct}%
-                </span>
-              </span>
-            </>
-          )}
-        </div>
-      </div>
+                ) : (
+                  <span>{phoneLink.connected ? 'Conectado' : 'Sin conexión'}</span>
+                )}
+              </div>
+            </div>
+          </div>
 
-      {/* Hero CTA: Open Phone Screen */}
-      <div className="relative z-10 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => openPhoneUri(phoneLink.app_url ?? 'ms-phone:')}
+            title="Abrir Enlace Móvil"
+            className="shrink-0 cursor-pointer rounded-lg border border-white/[0.1] bg-white/[0.05] px-2 py-1 text-[10.5px] font-medium text-white/80 transition hover:bg-white/[0.12] hover:text-white"
+          >
+            Ver
+          </button>
+        </div>
+
         <motion.button
           type="button"
-          whileHover={{ scale: 1.02 }}
-          whileTap={{ scale: 0.96 }}
+          whileHover={{ scale: 1.015 }}
+          whileTap={{ scale: 0.97 }}
           onClick={() => openPhoneUri(phoneLink.screen_url ?? phoneLink.app_url)}
-          className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-white py-2.5 text-xs font-semibold text-[#0B0C10] shadow-[0_6px_20px_rgba(255,255,255,0.2)] transition hover:bg-white/92"
+          className="fluent-accent-btn mt-2.5 flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg py-1.5 text-[11.5px]"
         >
           <Smartphone className="h-3.5 w-3.5" />
           <span>Abrir pantalla</span>
         </motion.button>
-
-        {/* Quick Phone Actions Grid */}
-        <div className="grid grid-cols-2 gap-1.5">
-          <PhoneQuickButton
-            icon={<MessageSquare className="h-3.5 w-3.5" />}
-            label="Mensajes"
-            onClick={() => openPhoneUri(phoneLink.messages_url ?? phoneLink.app_url)}
-          />
-          <PhoneQuickButton
-            icon={<Phone className="h-3.5 w-3.5" />}
-            label="Llamadas"
-            onClick={() => openPhoneUri(phoneLink.calls_url ?? phoneLink.app_url)}
-          />
-          <PhoneQuickButton
-            icon={<ImageIcon className="h-3.5 w-3.5" />}
-            label="Fotos"
-            onClick={() => openPhoneUri(phoneLink.photos_url ?? phoneLink.app_url)}
-          />
-          <PhoneQuickButton
-            icon={<Send className="h-3.5 w-3.5" />}
-            label="Enviar"
-            onClick={() => openPhoneUri(phoneLink.file_transfer_url ?? phoneLink.app_url)}
-          />
-        </div>
       </div>
 
-      {/* Footer link to full Phone Link app */}
-      <div className="relative z-10 border-t border-white/10 pt-2">
+      {/* Real Pinned Mobile Apps from Windows Phone Link */}
+      <div className="optical-surface relative z-10 flex min-h-0 flex-1 flex-col rounded-xl p-2.5">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] font-semibold text-[#a1a8b5]">
+            Apps del móvil
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setEditingApps((v) => !v)
+              setPickerQuery('')
+            }}
+            className={`cursor-pointer rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+              editingApps
+                ? 'border-white/20 bg-white/[0.12] text-white'
+                : 'border-white/[0.08] bg-white/[0.04] text-[#a1a8b5] hover:bg-white/[0.1] hover:text-white'
+            }`}
+          >
+            {editingApps ? 'Listo' : '+ Anclar'}
+          </button>
+        </div>
+
+        {editingApps ? (
+          <div className="flex min-h-0 flex-1 flex-col gap-1.5">
+            <input
+              type="text"
+              value={pickerQuery}
+              onChange={(e) => setPickerQuery(e.target.value)}
+              onKeyDown={(e) => e.stopPropagation()}
+              placeholder={`Buscar entre ${phoneApps.length} apps del móvil...`}
+              className="w-full rounded-md border border-white/[0.1] bg-black/25 px-2 py-1 text-[10.5px] text-white placeholder-[#6d7482] outline-none focus:border-[color:var(--win-accent-light)]/60"
+            />
+            <div className="nusa-scroll min-h-0 flex-1 space-y-1 overflow-y-auto pr-0.5">
+              {pickerFiltered.map((app) => {
+                const isPinned = (pinnedPkgs ?? []).includes(app.package_id)
+                return (
+                  <button
+                    key={app.package_id}
+                    type="button"
+                    onClick={() => togglePinPkg(app.package_id)}
+                    className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2 py-1 text-left transition ${
+                      isPinned
+                        ? 'border-[color:var(--win-accent-light)]/45 bg-white/[0.09] text-white'
+                        : 'border-transparent bg-white/[0.03] text-white/80 hover:bg-white/[0.07]'
+                    }`}
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      {app.icon_data_url ? (
+                        <img
+                          src={app.icon_data_url}
+                          alt={app.name}
+                          className="h-5 w-5 shrink-0 rounded-md object-cover"
+                        />
+                      ) : (
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-white/10 text-[9px] font-semibold text-white/70">
+                          {app.name.slice(0, 2).toUpperCase()}
+                        </span>
+                      )}
+                      <span className="truncate text-[11px] font-medium">{app.name}</span>
+                    </div>
+                    {isPinned ? (
+                      <Check
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: 'var(--win-accent-light)' }}
+                      />
+                    ) : (
+                      <Plus className="h-3 w-3 shrink-0 text-white/40" />
+                    )}
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        ) : (
+          <div className="nusa-scroll min-h-0 flex-1 overflow-y-auto pr-0.5">
+            {pinnedMobileApps.length === 0 ? (
+              <div className="flex h-full items-center justify-center text-center text-[10.5px] text-[#6d7482]">
+                Pulsa + Anclar para elegir apps de tu móvil
+              </div>
+            ) : (
+              <div className="grid grid-cols-4 gap-1.5">
+                {pinnedMobileApps.map((app) => (
+                  <motion.button
+                    key={app.package_id}
+                    type="button"
+                    whileTap={{ scale: 0.94 }}
+                    onClick={() => openPhoneUri(app.launch_uri)}
+                    title={`Abrir ${app.name} en Enlace Móvil`}
+                    className="flex w-full cursor-pointer flex-col items-center gap-1 rounded-lg border border-transparent p-1 transition hover:border-white/[0.1] hover:bg-white/[0.07]"
+                  >
+                    {app.icon_data_url ? (
+                      <img
+                        src={app.icon_data_url}
+                        alt={app.name}
+                        draggable={false}
+                        className="h-8 w-8 rounded-lg object-cover shadow-sm"
+                      />
+                    ) : (
+                      <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/12 bg-white/[0.07] text-[10px] font-semibold text-white/80">
+                        {app.name.slice(0, 2).toUpperCase()}
+                      </span>
+                    )}
+                    <span className="w-full truncate text-center text-[9.5px] font-medium text-white/85">
+                      {app.name}
+                    </span>
+                  </motion.button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Quick Phone & System Shortcuts at Bottom */}
+      <div className="relative z-10 grid grid-cols-4 gap-1">
         <button
           type="button"
-          onClick={() => openPhoneUri(phoneLink.app_url ?? 'ms-phone:')}
-          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl py-1.5 text-[11px] font-medium text-white/55 transition hover:bg-white/10 hover:text-white"
+          onClick={() => openPhoneUri(phoneLink.messages_url ?? phoneLink.app_url)}
+          title="Mensajes"
+          className="optical-surface flex cursor-pointer items-center justify-center rounded-lg py-1.5 text-[#a1a8b5] transition hover:bg-white/[0.09] hover:text-white"
         >
-          <ExternalLink className="h-3 w-3" />
-          <span>Abrir Enlace Móvil</span>
+          <MessageSquare className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => openPhoneUri(phoneLink.calls_url ?? phoneLink.app_url)}
+          title="Llamadas"
+          className="optical-surface flex cursor-pointer items-center justify-center rounded-lg py-1.5 text-[#a1a8b5] transition hover:bg-white/[0.09] hover:text-white"
+        >
+          <Phone className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => openPhoneUri(phoneLink.photos_url ?? phoneLink.app_url)}
+          title="Fotos"
+          className="optical-surface flex cursor-pointer items-center justify-center rounded-lg py-1.5 text-[#a1a8b5] transition hover:bg-white/[0.09] hover:text-white"
+        >
+          <ImageIcon className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={() => openPhoneUri(phoneLink.file_transfer_url ?? phoneLink.app_url)}
+          title="Enviar archivo"
+          className="optical-surface flex cursor-pointer items-center justify-center rounded-lg py-1.5 text-[#a1a8b5] transition hover:bg-white/[0.09] hover:text-white"
+        >
+          <Send className="h-3.5 w-3.5" />
         </button>
       </div>
     </motion.div>
@@ -416,6 +574,7 @@ export function LauncherPanel({
   onPinApp,
   onUnpinApp,
   onClose,
+  onCaptureGuard,
 }: Props) {
   const [query, setQuery] = useState('')
   const [apps, setApps] = useState<LauncherApp[]>(() => cachedApps ?? [])
@@ -743,6 +902,15 @@ export function LauncherPanel({
       onClose()
       return
     }
+    if (e.key === 'Tab') {
+      e.preventDefault()
+      e.stopPropagation()
+      const q = query.trim()
+      setAgyInitialPrompt(q || null)
+      setAgyOpen(true)
+      setQuery('')
+      return
+    }
     if (e.key === 'ArrowDown') {
       e.preventDefault()
       setRowMenu(null)
@@ -810,6 +978,7 @@ export function LauncherPanel({
     return (
       <AgyQuickChat
         initialPrompt={agyInitialPrompt}
+        onCaptureGuard={onCaptureGuard}
         onBack={() => {
           setAgyOpen(false)
           setAgyInitialPrompt(null)
@@ -831,47 +1000,73 @@ export function LauncherPanel({
       className="relative flex h-[376px] w-[480px] flex-col p-3.5 text-white"
     >
       {/* Search bar */}
-      <div className="relative z-10 mb-2.5 flex items-center gap-2 rounded-2xl border border-white/12 bg-white/[0.06] px-3 py-2.5">
-        <Search className="h-4 w-4 shrink-0 text-white/50" />
+      <div className="relative z-10 mb-2.5 flex items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.05] px-3 py-2 focus-within:border-[color:var(--win-accent-light)]/50">
+        <Search className="h-4 w-4 shrink-0 text-[#a1a8b5]" />
         <input
           ref={inputRef}
           autoFocus
           type="text"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder="Buscar apps, juegos, cálculos o ?preguntar a agy..."
-          className="min-w-0 flex-1 bg-transparent text-[13px] text-white placeholder-white/35 focus:outline-none select-text"
+          placeholder="Buscar apps, archivos o preguntar a la IA..."
+          className="min-w-0 flex-1 bg-transparent text-[13px] text-white placeholder-[#6d7482] focus:outline-none select-text"
         />
         {query ? (
-          <button
-            type="button"
-            onClick={() => setQuery('')}
-            className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-white/45 hover:bg-white/12 hover:text-white"
-          >
-            <X className="h-3 w-3" />
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const q = query.trim()
+                setAgyInitialPrompt(q || null)
+                setAgyOpen(true)
+                setQuery('')
+              }}
+              title="Enviar directo a Antigravity (Tab)"
+              style={{
+                borderColor: 'rgba(var(--win-accent-light-rgb), 0.35)',
+                backgroundColor: 'rgba(var(--win-accent-rgb), 0.18)',
+                color: 'var(--win-accent-light)',
+              }}
+              className="flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:brightness-110"
+            >
+              <Sparkles className="h-3 w-3" />
+              <span>IA</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-white/45 hover:bg-white/12 hover:text-white"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </div>
         ) : (
           <div className="flex items-center gap-1">
             <button
               type="button"
-              title="Abrir chat rápido con Antigravity (agy)"
+              title="Abrir chat rápido con Antigravity (Tab)"
               onClick={() => {
                 setAgyInitialPrompt(null)
                 setAgyOpen(true)
               }}
-              className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-[#34D399]/80 transition hover:bg-[#34D399]/15 hover:text-[#34D399]"
+              style={{
+                borderColor: 'rgba(var(--win-accent-light-rgb), 0.3)',
+                backgroundColor: 'rgba(var(--win-accent-rgb), 0.14)',
+                color: 'var(--win-accent-light)',
+              }}
+              className="flex cursor-pointer items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition hover:brightness-110"
             >
               <Sparkles className="h-3 w-3" />
+              <span>IA</span>
             </button>
             <button
               type="button"
               title="Reindexar aplicaciones instaladas"
               onClick={() => loadApps(true)}
-              className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-white/40 transition hover:bg-white/12 hover:text-white"
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-[#a1a8b5] transition hover:bg-white/10 hover:text-white"
             >
               <RefreshCw className={`h-3 w-3 ${refreshing ? 'animate-spin' : ''}`} />
             </button>
-            <span className="kbd-chip">Esc</span>
           </div>
         )}
       </div>
@@ -1340,27 +1535,5 @@ export function LauncherPanel({
         </div>
       )}
     </div>
-  )
-}
-
-function PhoneQuickButton({
-  icon,
-  label,
-  onClick,
-}: {
-  icon: React.ReactNode
-  label: string
-  onClick: () => void
-}) {
-  return (
-    <motion.button
-      type="button"
-      whileTap={{ scale: 0.94 }}
-      onClick={onClick}
-      className="optical-surface flex cursor-pointer flex-col items-center justify-center gap-1 rounded-xl py-2.5 text-[10.5px] font-medium text-white/80 transition hover:bg-white/12 hover:text-white"
-    >
-      {icon}
-      <span>{label}</span>
-    </motion.button>
   )
 }

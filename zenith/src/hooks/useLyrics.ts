@@ -49,38 +49,83 @@ export function useLyrics(
   const [loading, setLoading] = useState(false)
   const [offsetSecs, setOffsetSecs] = useState(0)
   const lastTrackKey = useRef<string>('')
+  const requestSeqRef = useRef<number>(0)
+  const retryTimerRef = useRef<number | null>(null)
 
   const trackKey = `${artist}::${title}`
 
-  const reload = useCallback(async () => {
-    if (!title.trim()) {
-      setLyrics(null)
-      return
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
     }
-    setLoading(true)
-    try {
-      const res = await invoke<LyricsResult>('fetch_lyrics', { artist, title })
-      setLyrics(res)
-    } catch {
-      setLyrics(null)
-    } finally {
-      setLoading(false)
-    }
-  }, [artist, title])
+  }, [])
+
+  const runFetch = useCallback(
+    async (allowRetry: boolean) => {
+      clearRetryTimer()
+      const seq = ++requestSeqRef.current
+      if (!title.trim()) {
+        setLyrics(null)
+        setLoading(false)
+        return
+      }
+      setLoading(true)
+      try {
+        const res = await invoke<LyricsResult>('fetch_lyrics', { artist, title })
+        if (seq !== requestSeqRef.current) return
+        setLyrics(res)
+        setLoading(false)
+      } catch {
+        if (seq !== requestSeqRef.current) return
+        setLyrics(null)
+        setLoading(false)
+        if (allowRetry) {
+          retryTimerRef.current = window.setTimeout(() => {
+            retryTimerRef.current = null
+            if (seq === requestSeqRef.current) {
+              void runFetch(false)
+            }
+          }, 2500)
+        }
+      }
+    },
+    [artist, title, clearRetryTimer],
+  )
+
+  const reload = useCallback(() => runFetch(false), [runFetch])
 
   useEffect(() => {
-    if (!hasSession) {
+    if (!hasSession || !title.trim()) {
+      requestSeqRef.current++
+      clearRetryTimer()
       lastTrackKey.current = ''
       setLyrics(null)
+      setLoading(false)
       setOffsetSecs(0)
       return
     }
     if (trackKey !== lastTrackKey.current) {
       lastTrackKey.current = trackKey
+      requestSeqRef.current++
+      clearRetryTimer()
+      setLyrics(null)
       setOffsetSecs(0)
-      void reload()
+      const debounceId = window.setTimeout(() => {
+        void runFetch(true)
+      }, 180)
+      return () => {
+        window.clearTimeout(debounceId)
+      }
     }
-  }, [hasSession, trackKey, reload])
+  }, [hasSession, title, trackKey, runFetch, clearRetryTimer])
+
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current++
+      clearRetryTimer()
+    }
+  }, [clearRetryTimer])
 
   const syncedLines = useMemo(
     () => (lyrics?.synced_lyrics ? parseLrc(lyrics.synced_lyrics) : []),

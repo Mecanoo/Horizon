@@ -314,6 +314,12 @@ export function SettingsPanel({
                     onChange={(v) => onUpdate('showVolumeControl', v)}
                   />
                   <ToggleRow
+                    label="Botón de No molestar"
+                    description="Silencia y oculta las notificaciones de Zenith con un clic"
+                    checked={settings.showDndControl}
+                    onChange={(v) => onUpdate('showDndControl', v)}
+                  />
+                  <ToggleRow
                     label="Integración con Enlace Móvil"
                     description="Muestra tu teléfono y acceso rápido a su pantalla en el lanzador"
                     checked={settings.showPhoneLink}

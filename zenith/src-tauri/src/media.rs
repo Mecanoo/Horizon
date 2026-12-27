@@ -201,6 +201,45 @@ fn send_smtc_control(_action: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn seek_smtc_position(position_secs: f64) -> Result<(), String> {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+
+    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .map_err(|e| e.to_string())?
+        .get()
+        .map_err(|e| e.to_string())?;
+    let session = manager.GetCurrentSession().map_err(|e| e.to_string())?;
+
+    let clamped_secs = position_secs.max(0.0);
+    let requested_100ns = (clamped_secs * 10_000_000.0).round() as i64;
+    let target_100ns = session
+        .GetTimelineProperties()
+        .ok()
+        .map(|tl| {
+            let start = tl.StartTime().map(|d| d.Duration).unwrap_or(0);
+            let end = tl.EndTime().map(|d| d.Duration).unwrap_or(0);
+            let abs = start.saturating_add(requested_100ns);
+            if end > start {
+                abs.clamp(start, end)
+            } else {
+                abs.max(0)
+            }
+        })
+        .unwrap_or_else(|| requested_100ns.max(0));
+
+    let _ = session
+        .TryChangePlaybackPositionAsync(target_100ns)
+        .map_err(|e| e.to_string())?
+        .get();
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn seek_smtc_position(_position_secs: f64) -> Result<(), String> {
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn get_media_state() -> MediaState {
     tokio::task::spawn_blocking(read_smtc_state)
@@ -211,6 +250,13 @@ pub async fn get_media_state() -> MediaState {
 #[tauri::command]
 pub async fn media_control(action: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || send_smtc_control(&action))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn media_seek(position_secs: f64) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || seek_smtc_position(position_secs))
         .await
         .map_err(|e| e.to_string())?
 }

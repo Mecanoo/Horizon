@@ -1,3 +1,4 @@
+mod accent;
 mod antigravity;
 mod audio;
 mod hotkey;
@@ -5,6 +6,8 @@ mod icons;
 mod launcher;
 mod overlay;
 mod phone_link;
+mod screen;
+mod storage;
 mod taskbar;
 mod watchdog;
 mod windows_mgr;
@@ -42,6 +45,7 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 overlay::position_bottom_center(&window);
                 overlay::apply_tool_window_style(&window);
+                overlay::enforce_click_through(&window, true);
                 overlay::apply_low_memory_mode(&window);
                 overlay::attach_webview_hotkey_guard(&window);
             }
@@ -86,7 +90,18 @@ pub fn run() {
             launcher::run_system_action,
             antigravity::list_agy_models,
             antigravity::send_agy_message,
+            antigravity::warm_agy_worker,
+            antigravity::stop_agy_message,
+            antigravity::reset_agy_worker,
+            antigravity::load_shared_agy_chat,
+            antigravity::save_shared_agy_chat,
+            antigravity::get_agy_live_state,
+            antigravity::get_pc_context_preview,
+            antigravity::execute_horizon_action,
+            screen::capture_screen_for_agy,
+            screen::capture_window_for_agy,
             phone_link::get_phone_link_state,
+            phone_link::get_phone_link_apps,
             phone_link::open_phone_link_uri,
             audio::get_audio_state,
             audio::set_default_audio_device,
@@ -95,6 +110,12 @@ pub fn run() {
             audio::set_session_volume,
             audio::toggle_session_mute,
             audio::get_power_status,
+            storage::load_persisted_store,
+            storage::save_persisted_entries,
+            storage::get_do_not_disturb,
+            storage::set_do_not_disturb,
+            storage::open_windows_dnd_settings,
+            accent::get_windows_accent,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Harbor");

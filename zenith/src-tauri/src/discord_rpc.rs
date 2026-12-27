@@ -107,12 +107,15 @@ impl RpcConnection {
 #[derive(Deserialize)]
 struct OAuthTokenResponse {
     access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscordAuthResult {
     pub username: String,
     pub access_token: String,
+    pub refresh_token: Option<String>,
 }
 
 #[tauri::command]
@@ -197,6 +200,7 @@ pub async fn connect_discord_rpc(
 
     // Step 3: Authenticate the IPC session with the access_token
     let access_token = token_data.access_token;
+    let refresh_token = token_data.refresh_token;
     let access_token_clone = access_token.clone();
     let username = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let resp = conn.send_command(
@@ -222,47 +226,127 @@ pub async fn connect_discord_rpc(
     Ok(DiscordAuthResult {
         username,
         access_token,
+        refresh_token,
     })
 }
 
+fn try_ipc_authenticate(cid: &str, token: &str) -> Result<String, String> {
+    let pipe = RpcConnection::open_pipe()?;
+    let mut conn = RpcConnection { pipe, nonce: 0 };
+
+    conn.write_frame(0, &json!({ "v": 1, "client_id": cid }))?;
+    let (_, ready) = conn.read_frame()?;
+    if ready.get("evt").and_then(|v| v.as_str()) == Some("ERROR") {
+        return Err("Error en handshake con Discord".to_string());
+    }
+
+    let resp = conn.send_command("AUTHENTICATE", json!({ "access_token": token }))?;
+    let user = resp
+        .get("data")
+        .and_then(|d| d.get("user"))
+        .and_then(|u| u.get("username"))
+        .and_then(|n| n.as_str())
+        .unwrap_or("Discord")
+        .to_string();
+
+    if let Ok(mut guard) = RPC_CLIENT.lock() {
+        *guard = Some(conn);
+    }
+    Ok(user)
+}
+
 /// Silently reconnects to Discord Desktop using a previously saved access_token (no popup).
+/// If the access_token expired and a refresh_token + client_secret are available, refreshes it automatically.
 #[tauri::command]
 pub async fn reconnect_discord_rpc(
     client_id: String,
+    client_secret: Option<String>,
     access_token: String,
-) -> Result<String, String> {
+    refresh_token: Option<String>,
+) -> Result<DiscordAuthResult, String> {
     let cid = client_id.trim().to_string();
     let token = access_token.trim().to_string();
-    if cid.is_empty() || token.is_empty() {
+    let secret = client_secret.unwrap_or_default().trim().to_string();
+    let rtoken = refresh_token.unwrap_or_default().trim().to_string();
+
+    if cid.is_empty() || (token.is_empty() && rtoken.is_empty()) {
         return Err("Faltan credenciales guardadas".to_string());
     }
 
-    tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let pipe = RpcConnection::open_pipe()?;
-        let mut conn = RpcConnection { pipe, nonce: 0 };
+    // 1. Try existing access_token first
+    if !token.is_empty() {
+        let cid_c = cid.clone();
+        let tok_c = token.clone();
+        let attempt = tokio::task::spawn_blocking(move || try_ipc_authenticate(&cid_c, &tok_c))
+            .await
+            .map_err(|e| e.to_string())?;
 
-        conn.write_frame(0, &json!({ "v": 1, "client_id": cid }))?;
-        let (_, ready) = conn.read_frame()?;
-        if ready.get("evt").and_then(|v| v.as_str()) == Some("ERROR") {
-            return Err("Error en handshake con Discord".to_string());
+        match attempt {
+            Ok(username) => {
+                return Ok(DiscordAuthResult {
+                    username,
+                    access_token: token,
+                    refresh_token: if rtoken.is_empty() { None } else { Some(rtoken) },
+                });
+            }
+            Err(err) => {
+                // If Discord Desktop isn't open yet, bail immediately without hitting OAuth2
+                if err.contains("pipe discord-ipc") {
+                    return Err(err);
+                }
+                if rtoken.is_empty() || secret.is_empty() {
+                    return Err(err);
+                }
+            }
         }
+    }
 
-        let resp = conn.send_command("AUTHENTICATE", json!({ "access_token": token }))?;
-        let user = resp
-            .get("data")
-            .and_then(|d| d.get("user"))
-            .and_then(|u| u.get("username"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("Discord")
-            .to_string();
+    // 2. Access token expired/invalid: silently exchange refresh_token for a new token pair
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
 
-        if let Ok(mut guard) = RPC_CLIENT.lock() {
-            *guard = Some(conn);
-        }
-        Ok(user)
+    let refresh_resp = http
+        .post("https://discord.com/api/oauth2/token")
+        .form(&[
+            ("client_id", cid.as_str()),
+            ("client_secret", secret.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", rtoken.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Error al refrescar token OAuth2: {}", e))?;
+
+    if !refresh_resp.status().is_success() {
+        let status = refresh_resp.status().as_u16();
+        let body = refresh_resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Discord rechazó el refresh_token (HTTP {}): {}",
+            status, body
+        ));
+    }
+
+    let refreshed: OAuthTokenResponse = refresh_resp
+        .json()
+        .await
+        .map_err(|e| format!("Respuesta OAuth2 inválida al refrescar: {}", e))?;
+
+    let new_access = refreshed.access_token;
+    let new_refresh = refreshed.refresh_token.or_else(|| Some(rtoken));
+    let cid_c = cid.clone();
+    let new_access_c = new_access.clone();
+
+    let username = tokio::task::spawn_blocking(move || try_ipc_authenticate(&cid_c, &new_access_c))
+        .await
+        .map_err(|e| e.to_string())??;
+
+    Ok(DiscordAuthResult {
+        username,
+        access_token: new_access,
+        refresh_token: new_refresh,
     })
-    .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

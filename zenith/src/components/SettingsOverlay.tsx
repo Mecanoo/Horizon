@@ -15,8 +15,11 @@ import { useEffect, useState } from 'react'
 import type {
   AppSettings,
   CalendarProvider,
+  HudConflictPriority,
   JellyPreset,
   LinkedCalendar,
+  PillSizeMode,
+  WidgetId,
 } from '../hooks/useSettings'
 import { type NotificationSoundPreset, playNotificationSound } from '../utils/sound'
 
@@ -38,6 +41,7 @@ interface Props {
   agyModelsLoading: boolean
   onRefreshModels: () => void
   onTestNotification: () => void
+  onTestIncomingCall: () => void
   discordRpcConnected: boolean
   discordRpcUser: string | null
   discordRpcConnecting: boolean
@@ -61,10 +65,36 @@ const JELLY_OPTIONS: { id: JellyPreset; label: string }[] = [
   { id: 'extremo', label: 'Extremo' },
 ]
 
+const PILL_SIZE_MODE_OPTIONS: { id: PillSizeMode; label: string }[] = [
+  { id: 'auto', label: 'Automático' },
+  { id: 'manual', label: 'Manual' },
+]
+
+const PILL_WIDTH_PRESETS: { label: string; width: number }[] = [
+  { label: 'Compacta', width: 300 },
+  { label: 'Media', width: 420 },
+  { label: 'Ancha', width: 540 },
+]
+
+const PRIORITY_OPTIONS: { id: HudConflictPriority; label: string }[] = [
+  { id: 'calls', label: 'Llamadas' },
+  { id: 'music', label: 'Música' },
+]
+
 const SOUND_OPTIONS: { id: NotificationSoundPreset; label: string }[] = [
   { id: 'cristal', label: 'Cristal' },
   { id: 'gota', label: 'Gota' },
   { id: 'pulso', label: 'Pulso' },
+]
+
+const WIDGET_TOGGLES: { id: WidgetId; label: string; description: string }[] = [
+  { id: 'clock', label: 'Hora y calendario', description: 'Reloj, fecha y próximos eventos' },
+  { id: 'shelf', label: 'Archivos (Shelf)', description: 'Bandeja temporal para arrastrar archivos' },
+  { id: 'timers', label: 'Temporizadores', description: 'Cuenta atrás, Pomodoro y alertas' },
+  { id: 'music', label: 'Música y letras', description: 'Controles de reproducción y letras' },
+  { id: 'chat', label: 'Antigravity (IA)', description: 'Chat rápido y acciones del PC' },
+  { id: 'system', label: 'Sistema y clima', description: 'CPU, RAM, red y previsión meteorológica' },
+  { id: 'notifications', label: 'Notificaciones', description: 'Historial de avisos de Windows' },
 ]
 
 const CALENDAR_SWATCHES = [
@@ -112,6 +142,7 @@ export function SettingsOverlay({
   agyModelsLoading,
   onRefreshModels,
   onTestNotification,
+  onTestIncomingCall,
   discordRpcConnected,
   discordRpcUser,
   discordRpcConnecting,
@@ -169,6 +200,21 @@ export function SettingsOverlay({
       'calendars',
       settings.calendars.filter((c) => c.id !== id),
     )
+  }
+
+  const isWidgetActive = (id: WidgetId) =>
+    id === 'music'
+      ? settings.enabledWidgets.music && settings.showMusicHud
+      : settings.enabledWidgets[id]
+
+  const enabledWidgetCount = WIDGET_TOGGLES.filter((w) => isWidgetActive(w.id)).length
+
+  const toggleWidget = (id: WidgetId, next: boolean) => {
+    if (!next && enabledWidgetCount <= 1) return
+    if (id === 'music' && next && !settings.showMusicHud) {
+      onUpdate('showMusicHud', true)
+    }
+    onUpdate('enabledWidgets', { ...settings.enabledWidgets, [id]: next })
   }
 
   return (
@@ -271,21 +317,64 @@ export function SettingsOverlay({
                     onChange={(v) => onUpdate('autoHideFullscreen', !v)}
                   />
                   <ToggleRow
-                    label="Abrir en Música si suena algo"
-                    description="Si no hay música, abre directamente en Hora"
-                    checked={settings.autoOpenMusic}
-                    onChange={(v) => onUpdate('autoOpenMusic', v)}
+                    label="Desplegar al mantener el ratón (0,5 s)"
+                    description="Abre el menú rápido (o el completo si no hay llamada ni música) tras 0,5 s sobre la píldora"
+                    checked={settings.hoverAutoExpand}
+                    onChange={(v) => onUpdate('hoverAutoExpand', v)}
                   />
+                  {settings.showMusicHud && settings.enabledWidgets.music && (
+                    <ToggleRow
+                      label="Abrir en Música si suena algo"
+                      description="Si no hay música, abre directamente en Hora"
+                      checked={settings.autoOpenMusic}
+                      onChange={(v) => onUpdate('autoOpenMusic', v)}
+                    />
+                  )}
+                </div>
+
+                <div className="optical-surface space-y-2.5 rounded-[18px] p-3.5">
+                  <div className="flex items-center justify-between">
+                    <SectionLabel>Widgets visibles</SectionLabel>
+                    <span className="font-mono-chip text-[10px] tabular-nums text-white/45">
+                      {enabledWidgetCount}/{WIDGET_TOGGLES.length}
+                    </span>
+                  </div>
+                  {WIDGET_TOGGLES.map((w) => {
+                    const isActive = isWidgetActive(w.id)
+                    return (
+                      <ToggleRow
+                        key={w.id}
+                        label={w.label}
+                        description={w.description}
+                        checked={isActive}
+                        disabled={isActive && enabledWidgetCount <= 1}
+                        onChange={(v) => toggleWidget(w.id, v)}
+                      />
+                    )
+                  })}
+                  {enabledWidgetCount <= 1 && (
+                    <p className="text-[10.5px] text-white/45">
+                      Debe quedar al menos 1 widget activo.
+                    </p>
+                  )}
                 </div>
 
                 <div className="optical-surface space-y-2.5 rounded-[18px] p-3.5">
                   <SectionLabel>Elementos en el HUD cerrado</SectionLabel>
                   <ToggleRow
-                    label="Letras sincronizadas"
-                    description="Muestra el verso actual en la píldora"
-                    checked={settings.hudLyrics}
-                    onChange={(v) => onUpdate('hudLyrics', v)}
+                    label="Menú y HUD de música"
+                    description="Píldora, carátula, letras y pestaña Música"
+                    checked={settings.showMusicHud}
+                    onChange={(v) => onUpdate('showMusicHud', v)}
                   />
+                  {settings.showMusicHud && (
+                    <ToggleRow
+                      label="Letras sincronizadas"
+                      description="Muestra el verso actual en la píldora"
+                      checked={settings.hudLyrics}
+                      onChange={(v) => onUpdate('hudLyrics', v)}
+                    />
+                  )}
                   <ToggleRow
                     label="Clima y temperatura"
                     checked={settings.showWeatherHud}
@@ -321,54 +410,80 @@ export function SettingsOverlay({
             )}
 
             {activeTab === 'glass' && (
-              <div className="optical-surface space-y-4 rounded-[18px] p-4">
-                <SectionLabel>Cristal óptico y física</SectionLabel>
+              <>
+                <div className="optical-surface space-y-4 rounded-[18px] p-4">
+                  <SectionLabel>Cristal óptico y física</SectionLabel>
 
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
-                    <span className="text-white/90">Opacidad del cristal</span>
-                    <span className="font-mono-chip text-[11px] tabular-nums text-white/55">
-                      {settings.glassOpacity}%
-                    </span>
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="text-white/90">Opacidad del cristal</span>
+                      <span className="font-mono-chip text-[11px] tabular-nums text-white/55">
+                        {settings.glassOpacity}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={45}
+                      max={95}
+                      step={1}
+                      value={settings.glassOpacity}
+                      onChange={(e) => onUpdate('glassOpacity', Number(e.target.value))}
+                      className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-white"
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={45}
-                    max={95}
-                    step={1}
-                    value={settings.glassOpacity}
-                    onChange={(e) => onUpdate('glassOpacity', Number(e.target.value))}
-                    className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-white"
-                  />
+
+                  <div>
+                    <div className="mb-1.5 flex items-center justify-between text-xs">
+                      <span className="text-white/90">Tinte ambiental de carátula</span>
+                      <span className="font-mono-chip text-[11px] tabular-nums text-white/55">
+                        {settings.albumTint}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={35}
+                      step={1}
+                      value={settings.albumTint}
+                      onChange={(e) => onUpdate('albumTint', Number(e.target.value))}
+                      className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-white"
+                    />
+                  </div>
+
+                  <div>
+                    <div className="mb-2 text-xs text-white/90">Rebote gelatinoso</div>
+                    <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/10 bg-black/30 p-1">
+                      {JELLY_OPTIONS.map((opt) => {
+                        const active = settings.jellyPreset === opt.id
+                        return (
+                          <button
+                            key={opt.id}
+                            onClick={() => onUpdate('jellyPreset', opt.id)}
+                            className={`cursor-pointer rounded-lg py-1.5 text-[11px] font-medium transition ${
+                              active
+                                ? 'bg-white text-[#0B0C10] shadow-sm'
+                                : 'text-white/60 hover:bg-white/[0.06] hover:text-white'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
                 </div>
 
-                <div>
-                  <div className="mb-1.5 flex items-center justify-between text-xs">
-                    <span className="text-white/90">Tinte ambiental de carátula</span>
-                    <span className="font-mono-chip text-[11px] tabular-nums text-white/55">
-                      {settings.albumTint}%
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    min={0}
-                    max={35}
-                    step={1}
-                    value={settings.albumTint}
-                    onChange={(e) => onUpdate('albumTint', Number(e.target.value))}
-                    className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-white"
-                  />
-                </div>
+                <div className="optical-surface space-y-3.5 rounded-[18px] p-4">
+                  <SectionLabel>Tamaño de la píldora</SectionLabel>
 
-                <div>
-                  <div className="mb-2 text-xs text-white/90">Rebote gelatinoso</div>
-                  <div className="grid grid-cols-3 gap-1.5 rounded-xl border border-white/10 bg-black/30 p-1">
-                    {JELLY_OPTIONS.map((opt) => {
-                      const active = settings.jellyPreset === opt.id
+                  <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-black/30 p-1">
+                    {PILL_SIZE_MODE_OPTIONS.map((opt) => {
+                      const active = settings.pillSizeMode === opt.id
                       return (
                         <button
                           key={opt.id}
-                          onClick={() => onUpdate('jellyPreset', opt.id)}
+                          type="button"
+                          onClick={() => onUpdate('pillSizeMode', opt.id)}
                           className={`cursor-pointer rounded-lg py-1.5 text-[11px] font-medium transition ${
                             active
                               ? 'bg-white text-[#0B0C10] shadow-sm'
@@ -380,8 +495,56 @@ export function SettingsOverlay({
                       )
                     })}
                   </div>
+
+                  <p className="text-[11px] leading-relaxed text-[#A1A6B3]">
+                    {settings.pillSizeMode === 'auto'
+                      ? 'Se adapta dinámicamente al contenido y se ensancha al reproducir música para evitar que se corte la letra (hasta 620 px).'
+                      : 'Mantiene un ancho fijo para la píldora cerrada.'}
+                  </p>
+
+                  {settings.pillSizeMode === 'manual' && (
+                    <div className="space-y-2.5 pt-0.5">
+                      <div>
+                        <div className="mb-1.5 flex items-center justify-between text-xs">
+                          <span className="text-white/90">Ancho personalizado</span>
+                          <span className="font-mono-chip text-[11px] tabular-nums text-white/65">
+                            {settings.pillManualWidth} px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={260}
+                          max={620}
+                          step={8}
+                          value={settings.pillManualWidth}
+                          onChange={(e) => onUpdate('pillManualWidth', Number(e.target.value))}
+                          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-white"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {PILL_WIDTH_PRESETS.map((preset) => {
+                          const active = Math.abs(settings.pillManualWidth - preset.width) <= 8
+                          return (
+                            <button
+                              key={preset.label}
+                              type="button"
+                              onClick={() => onUpdate('pillManualWidth', preset.width)}
+                              className={`cursor-pointer rounded-xl border py-1.5 text-[10.5px] font-medium transition ${
+                                active
+                                  ? 'border-white/30 bg-white/16 text-white'
+                                  : 'border-white/10 bg-white/[0.04] text-white/60 hover:bg-white/[0.09] hover:text-white'
+                              }`}
+                            >
+                              {preset.label} · {preset.width}px
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </div>
+              </>
             )}
 
             {activeTab === 'integrations' && (
@@ -681,80 +844,141 @@ export function SettingsOverlay({
                 </div>
 
                 <div className="optical-surface space-y-2.5 rounded-[18px] p-3.5">
-                  <SectionLabel>Llamadas y Discord RPC</SectionLabel>
+                  <SectionLabel>Llamadas, Discord y Música</SectionLabel>
                   <ToggleRow
-                    label="HUD de llamadas activas"
-                    description="Discord, Vesktop, WhatsApp, Teams, Zoom y navegador"
+                    label="Menú de llamadas (otras apps)"
+                    description="WhatsApp, Teams, Zoom, Slack y navegador"
                     checked={settings.showCallHud}
                     onChange={(v) => onUpdate('showCallHud', v)}
                   />
                   <ToggleRow
-                    label="Discord RPC (avatares y mute nativo)"
-                    description="Se reconecta solo al iniciar tras la primera autorización"
-                    checked={settings.discordRpcEnabled}
-                    onChange={(v) => onUpdate('discordRpcEnabled', v)}
+                    label="Menú de Discord / Vesktop"
+                    description="Canales de voz, avatares y controles de Discord"
+                    checked={settings.showDiscordCallHud}
+                    onChange={(v) => onUpdate('showDiscordCallHud', v)}
+                  />
+                  <ToggleRow
+                    label="Menú y HUD de música"
+                    description="Píldora de música, letras y pestaña Música"
+                    checked={settings.showMusicHud}
+                    onChange={(v) => onUpdate('showMusicHud', v)}
                   />
 
-                  {settings.discordRpcEnabled && (
-                    <div className="space-y-2 pt-1">
-                      <input
-                        type="text"
-                        value={settings.discordClientId}
-                        onChange={(e) => onUpdate('discordClientId', e.target.value)}
-                        placeholder="Discord Client ID"
-                        className="w-full rounded-xl border border-white/12 bg-black/35 px-2.5 py-1.5 font-mono-chip text-[11px] text-white placeholder-white/30 focus:border-white/35 focus:outline-none select-text"
-                      />
-                      <input
-                        type="password"
-                        value={settings.discordClientSecret}
-                        onChange={(e) => onUpdate('discordClientSecret', e.target.value)}
-                        placeholder="Discord Client Secret"
-                        className="w-full rounded-xl border border-white/12 bg-black/35 px-2.5 py-1.5 font-mono-chip text-[11px] text-white placeholder-white/30 focus:border-white/35 focus:outline-none select-text"
-                      />
+                  {(settings.showCallHud || settings.showDiscordCallHud) && (
+                    <div className="pt-0.5">
+                      <button
+                        type="button"
+                        onClick={onTestIncomingCall}
+                        className="cursor-pointer rounded-lg border border-white/12 bg-white/[0.06] px-2.5 py-1 text-[10.5px] font-medium text-white/75 transition hover:bg-white/14 hover:text-white"
+                      >
+                        Probar llamada entrante
+                      </button>
+                    </div>
+                  )}
 
-                      <div className="flex items-center justify-between gap-2 pt-0.5">
-                        <div className="flex items-center gap-1.5 text-[11px]">
-                          <span
-                            className={`h-2 w-2 rounded-full ${
-                              discordRpcConnected
-                                ? 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.8)]'
-                                : 'bg-white/25'
-                            }`}
-                          />
-                          <span className="text-white/75">
-                            {discordRpcConnected
-                              ? `Conectado (${discordRpcUser ?? 'Discord'})`
-                              : 'Desconectado'}
-                          </span>
+                  {(settings.showCallHud || settings.showDiscordCallHud) && settings.showMusicHud && (
+                    <div className="space-y-1.5 border-t border-white/10 pt-2.5">
+                      <div>
+                        <div className="text-xs font-medium text-white/90">
+                          Prioridad si hay conflicto
                         </div>
-
-                        {discordRpcConnected ? (
-                          <button
-                            type="button"
-                            onClick={onDisconnectDiscordRpc}
-                            className="cursor-pointer rounded-xl border border-red-400/30 bg-red-500/15 px-3 py-1 text-[11px] font-medium text-red-200 transition hover:bg-red-500/25"
-                          >
-                            Desconectar
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            disabled={
-                              discordRpcConnecting ||
-                              !settings.discordClientId.trim() ||
-                              !settings.discordClientSecret.trim()
-                            }
-                            onClick={onConnectDiscordRpc}
-                            className="cursor-pointer rounded-xl bg-white px-3 py-1 text-[11px] font-semibold text-[#0B0C10] transition hover:bg-white/90 disabled:opacity-35"
-                          >
-                            {discordRpcConnecting ? 'Autorizando...' : 'Conectar'}
-                          </button>
-                        )}
+                        <div className="text-[10.5px] text-white/45">
+                          Qué se muestra y qué menú rápido se abre si hay llamada y música a la vez
+                        </div>
                       </div>
+                      <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-black/30 p-1">
+                        {PRIORITY_OPTIONS.map((opt) => {
+                          const active = settings.hudConflictPriority === opt.id
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => onUpdate('hudConflictPriority', opt.id)}
+                              className={`cursor-pointer rounded-lg py-1.5 text-[11px] font-medium transition ${
+                                active
+                                  ? 'bg-white text-[#0B0C10] shadow-sm'
+                                  : 'text-white/60 hover:bg-white/[0.06] hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
 
-                      {discordRpcError && (
-                        <div className="rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1.5 text-[10.5px] leading-snug text-red-200">
-                          {discordRpcError}
+                  {settings.showDiscordCallHud && (
+                    <div className="space-y-2.5 border-t border-white/10 pt-2.5">
+                      <ToggleRow
+                        label="Discord RPC (avatares y mute nativo)"
+                        description="Se reconecta solo al iniciar tras la primera autorización"
+                        checked={settings.discordRpcEnabled}
+                        onChange={(v) => onUpdate('discordRpcEnabled', v)}
+                      />
+
+                      {settings.discordRpcEnabled && (
+                        <div className="space-y-2 pt-1">
+                          <input
+                            type="text"
+                            value={settings.discordClientId}
+                            onChange={(e) => onUpdate('discordClientId', e.target.value)}
+                            placeholder="Discord Client ID"
+                            className="w-full rounded-xl border border-white/12 bg-black/35 px-2.5 py-1.5 font-mono-chip text-[11px] text-white placeholder-white/30 focus:border-white/35 focus:outline-none select-text"
+                          />
+                          <input
+                            type="password"
+                            value={settings.discordClientSecret}
+                            onChange={(e) => onUpdate('discordClientSecret', e.target.value)}
+                            placeholder="Discord Client Secret"
+                            className="w-full rounded-xl border border-white/12 bg-black/35 px-2.5 py-1.5 font-mono-chip text-[11px] text-white placeholder-white/30 focus:border-white/35 focus:outline-none select-text"
+                          />
+
+                          <div className="flex items-center justify-between gap-2 pt-0.5">
+                            <div className="flex items-center gap-1.5 text-[11px]">
+                              <span
+                                className={`h-2 w-2 rounded-full ${
+                                  discordRpcConnected
+                                    ? 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+                                    : 'bg-white/25'
+                                }`}
+                              />
+                              <span className="text-white/75">
+                                {discordRpcConnected
+                                  ? `Conectado (${discordRpcUser ?? 'Discord'})`
+                                  : 'Desconectado'}
+                              </span>
+                            </div>
+
+                            {discordRpcConnected ? (
+                              <button
+                                type="button"
+                                onClick={onDisconnectDiscordRpc}
+                                className="cursor-pointer rounded-xl border border-red-400/30 bg-red-500/15 px-3 py-1 text-[11px] font-medium text-red-200 transition hover:bg-red-500/25"
+                              >
+                                Desconectar
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={
+                                  discordRpcConnecting ||
+                                  !settings.discordClientId.trim() ||
+                                  !settings.discordClientSecret.trim()
+                                }
+                                onClick={onConnectDiscordRpc}
+                                className="cursor-pointer rounded-xl bg-white px-3 py-1 text-[11px] font-semibold text-[#0B0C10] transition hover:bg-white/90 disabled:opacity-35"
+                              >
+                                {discordRpcConnecting ? 'Autorizando...' : 'Conectar'}
+                              </button>
+                            )}
+                          </div>
+
+                          {discordRpcError && (
+                            <div className="rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1.5 text-[10.5px] leading-snug text-red-200">
+                              {discordRpcError}
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -781,11 +1005,13 @@ function ToggleRow({
   label,
   description,
   checked,
+  disabled = false,
   onChange,
 }: {
   label: string
   description?: string
   checked: boolean
+  disabled?: boolean
   onChange: (next: boolean) => void
 }) {
   return (
@@ -798,10 +1024,13 @@ function ToggleRow({
         type="button"
         role="switch"
         aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={`relative h-5 w-9 shrink-0 cursor-pointer rounded-full border transition-colors ${
-          checked ? 'border-white/30 bg-white' : 'border-white/15 bg-white/10'
-        }`}
+        disabled={disabled}
+        onClick={() => {
+          if (!disabled) onChange(!checked)
+        }}
+        className={`relative h-5 w-9 shrink-0 rounded-full border transition-colors ${
+          disabled ? 'cursor-not-allowed opacity-45' : 'cursor-pointer'
+        } ${checked ? 'border-white/30 bg-white' : 'border-white/15 bg-white/10'}`}
       >
         <motion.span
           animate={{ x: checked ? 17 : 2 }}

@@ -1,6 +1,17 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhoneAppItem {
+    pub package_id: String,
+    pub name: String,
+    pub device_id: String,
+    pub launch_uri: String,
+    pub icon_data_url: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct PhoneLinkState {
@@ -20,15 +31,13 @@ pub struct PhoneLinkState {
     pub app_url: Option<String>,
 }
 
-fn companion_json_path() -> Option<PathBuf> {
+fn your_phone_package_dir() -> Option<PathBuf> {
     let local_app_data = std::env::var("LOCALAPPDATA").ok()?;
-    let direct = PathBuf::from(&local_app_data)
-        .join(r"Packages\Microsoft.YourPhone_8wekyb3d8bbwe\LocalState\StartMenu\StartMenuCompanion.json");
+    let direct = PathBuf::from(&local_app_data).join(r"Packages\Microsoft.YourPhone_8wekyb3d8bbwe");
     if direct.exists() {
         return Some(direct);
     }
 
-    // Fallback: locate any Microsoft.YourPhone_* package folder dynamically
     let pkgs = PathBuf::from(&local_app_data).join("Packages");
     if let Ok(entries) = std::fs::read_dir(pkgs) {
         for entry in entries.flatten() {
@@ -38,16 +47,21 @@ fn companion_json_path() -> Option<PathBuf> {
                 .to_ascii_lowercase()
                 .starts_with("microsoft.yourphone_")
             {
-                let candidate = entry
-                    .path()
-                    .join(r"LocalState\StartMenu\StartMenuCompanion.json");
-                if candidate.exists() {
-                    return Some(candidate);
-                }
+                return Some(entry.path());
             }
         }
     }
     None
+}
+
+fn companion_json_path() -> Option<PathBuf> {
+    let pkg = your_phone_package_dir()?;
+    let candidate = pkg.join(r"LocalState\StartMenu\StartMenuCompanion.json");
+    if candidate.exists() {
+        Some(candidate)
+    } else {
+        None
+    }
 }
 
 fn walk_json(val: &Value, state: &mut PhoneLinkState) {
@@ -210,6 +224,253 @@ fn read_phone_link_state() -> PhoneLinkState {
 #[tauri::command]
 pub async fn get_phone_link_state() -> PhoneLinkState {
     tokio::task::spawn_blocking(read_phone_link_state)
+        .await
+        .unwrap_or_default()
+}
+
+fn friendly_phone_app_name(pkg: &str) -> String {
+    let lower = pkg.to_ascii_lowercase();
+    let known = match lower.as_str() {
+        "com.whatsapp" => Some("WhatsApp"),
+        "com.whatsapp.w4b" => Some("WhatsApp Business"),
+        "com.instagram.android" => Some("Instagram"),
+        "org.telegram.messenger" => Some("Telegram"),
+        "com.discord" => Some("Discord"),
+        "com.spotify.music" => Some("Spotify"),
+        "com.google.android.youtube" => Some("YouTube"),
+        "com.google.android.apps.youtube.music" => Some("YouTube Music"),
+        "com.google.android.gm" => Some("Gmail"),
+        "com.google.android.apps.maps" => Some("Google Maps"),
+        "com.google.android.apps.photos" => Some("Google Fotos"),
+        "com.google.android.apps.messaging" => Some("Mensajes"),
+        "com.google.android.keep" => Some("Google Keep"),
+        "com.google.android.calendar" => Some("Google Calendar"),
+        "com.openai.chatgpt" => Some("ChatGPT"),
+        "com.zhiliaoapp.musically" | "com.ss.android.ugc.trill" => Some("TikTok"),
+        "com.twitter.android" => Some("X"),
+        "com.facebook.katana" => Some("Facebook"),
+        "com.facebook.orca" => Some("Messenger"),
+        "com.reddit.frontpage" => Some("Reddit"),
+        "com.netflix.mediaclient" => Some("Netflix"),
+        "com.amazon.mshop.android.shopping" => Some("Amazon"),
+        "com.amazon.mp3" => Some("Amazon Music"),
+        "com.alibaba.aliexpresshd" => Some("AliExpress"),
+        "com.samsung.android.messaging" => Some("Mensajes"),
+        "com.samsung.android.dialer" => Some("Teléfono"),
+        "com.samsung.android.calendar" => Some("Calendario"),
+        "com.sec.android.gallery3d" => Some("Galería"),
+        "com.sec.android.app.camera" => Some("Cámara"),
+        "com.sec.android.app.popupcalculator" => Some("Calculadora"),
+        "com.sec.android.app.clockpackage" => Some("Reloj"),
+        "com.samsung.android.app.notes" => Some("Samsung Notes"),
+        "com.android.settings" => Some("Ajustes"),
+        "com.android.chrome" => Some("Chrome"),
+        "com.brave.browser" => Some("Brave"),
+        "com.chess" => Some("Chess.com"),
+        "com.intsig.camscanner" => Some("CamScanner"),
+        "com.azure.authenticator" => Some("Authenticator"),
+        "com.ringapp" => Some("Ring"),
+        "com.uber" | "com.ubercab" => Some("Uber"),
+        "com.glovo" => Some("Glovo"),
+        "com.wallapop" => Some("Wallapop"),
+        "com.vinted" => Some("Vinted"),
+        _ => None,
+    };
+    if let Some(name) = known {
+        return name.to_string();
+    }
+
+    // Fallback: pick most meaningful segment of the Android package ID
+    let parts: Vec<&str> = pkg.split('.').filter(|s| !s.is_empty()).collect();
+    let skip = [
+        "com", "org", "net", "io", "me", "cn", "es", "uk", "de", "fr", "www", "android", "app",
+        "apps", "mobile", "client", "main", "release", "hd", "international", "sec", "samsung",
+        "google",
+    ];
+    let candidate = parts
+        .iter()
+        .rev()
+        .find(|seg| !skip.contains(&seg.to_ascii_lowercase().as_str()))
+        .or_else(|| parts.last())
+        .copied()
+        .unwrap_or(pkg);
+
+    let mut chars = candidate.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => pkg.to_string(),
+    }
+}
+
+fn read_png_as_data_url(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 16 || bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+}
+
+fn load_temp_app_icons(pkg_dir: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    let dir = pkg_dir.join(r"TempState\app_icons");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.to_ascii_lowercase().ends_with(".png") {
+            continue;
+        }
+        // Format: app_icon_<package_id>_<version>.png
+        if let Some(rest) = fname.strip_prefix("app_icon_") {
+            if let Some(last_underscore) = rest.rfind('_') {
+                let pkg_id = &rest[..last_underscore];
+                if !pkg_id.is_empty() {
+                    map.insert(pkg_id.to_ascii_lowercase(), path);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn find_local_app_icon(
+    pkg_dir: &Path,
+    row_id: Option<i64>,
+    package_id: &str,
+    temp_icons: &HashMap<String, PathBuf>,
+) -> Option<String> {
+    if let Some(rid) = row_id {
+        let folder = pkg_dir
+            .join(r"LocalState\ApplicationIcons")
+            .join(format!("Microsoft.YourPhone.{}", rid));
+        for fname in ["Square150x150Logo.png", "Square44x44Logo.png"] {
+            let p = folder.join(fname);
+            if p.exists() {
+                if let Some(url) = read_png_as_data_url(&p) {
+                    return Some(url);
+                }
+            }
+        }
+    }
+
+    if let Some(p) = temp_icons.get(&package_id.to_ascii_lowercase()) {
+        if let Some(url) = read_png_as_data_url(p) {
+            return Some(url);
+        }
+    }
+
+    None
+}
+
+fn build_remoting_uri(device_id: &str, package_id: &str) -> String {
+    if device_id.is_empty() {
+        format!(
+            "ms-phone:remoting?packagename={}&launchsource=StartMenuCompanionFooter&scenarioId=remoting&startScenarioId=remoting",
+            package_id
+        )
+    } else {
+        format!(
+            "ms-phone:remoting?deviceid={}&packagename={}&launchsource=StartMenuCompanionFooter&scenarioId=remoting&startScenarioId=remoting",
+            device_id, package_id
+        )
+    }
+}
+
+fn read_phone_link_apps() -> Vec<PhoneAppItem> {
+    let Some(pkg_dir) = your_phone_package_dir() else {
+        return Vec::new();
+    };
+    let temp_icons = load_temp_app_icons(&pkg_dir);
+    let db_path = pkg_dir.join(r"LocalCache\Indexed\FullTrust\phone_apps.db");
+
+    let mut items: Vec<PhoneAppItem> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut fallback_device_id = String::new();
+
+    if db_path.exists() {
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT row_id, package_id, device_id FROM hosted_app_ids ORDER BY row_id ASC",
+            ) {
+                let rows = stmt.query_map([], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                });
+                if let Ok(rows) = rows {
+                    for row in rows.flatten() {
+                        let (row_id, package_id, device_id) = row;
+                        let pkg_trim = package_id.trim().to_string();
+                        if pkg_trim.is_empty() {
+                            continue;
+                        }
+                        if fallback_device_id.is_empty() && !device_id.is_empty() {
+                            fallback_device_id = device_id.clone();
+                        }
+                        let key = pkg_trim.to_ascii_lowercase();
+                        if seen.contains_key(&key) {
+                            continue;
+                        }
+                        let icon_data_url =
+                            find_local_app_icon(&pkg_dir, Some(row_id), &pkg_trim, &temp_icons);
+                        let launch_uri = build_remoting_uri(&device_id, &pkg_trim);
+                        let idx = items.len();
+                        seen.insert(key, idx);
+                        items.push(PhoneAppItem {
+                            name: friendly_phone_app_name(&pkg_trim),
+                            package_id: pkg_trim,
+                            device_id,
+                            launch_uri,
+                            icon_data_url,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Also include any apps present in TempState/app_icons not yet in hosted_app_ids
+    for (pkg_lower, icon_path) in &temp_icons {
+        if seen.contains_key(pkg_lower) {
+            continue;
+        }
+        let icon_data_url = read_png_as_data_url(icon_path);
+        let launch_uri = build_remoting_uri(&fallback_device_id, pkg_lower);
+        items.push(PhoneAppItem {
+            name: friendly_phone_app_name(pkg_lower),
+            package_id: pkg_lower.clone(),
+            device_id: fallback_device_id.clone(),
+            launch_uri,
+            icon_data_url,
+        });
+    }
+
+    // Sort: apps with real icons first, then alphabetically by friendly name
+    items.sort_by(|a, b| {
+        b.icon_data_url
+            .is_some()
+            .cmp(&a.icon_data_url.is_some())
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+
+    items
+}
+
+#[tauri::command]
+pub async fn get_phone_link_apps() -> Vec<PhoneAppItem> {
+    tokio::task::spawn_blocking(read_phone_link_apps)
         .await
         .unwrap_or_default()
 }

@@ -97,6 +97,7 @@ export interface DockSettings {
   iconSize: IconSizePreset
   showHoverLabels: boolean
   showVolumeControl: boolean
+  showDndControl: boolean
   showPhoneLink: boolean
 }
 
@@ -111,5 +112,6 @@ export const DEFAULT_DOCK_SETTINGS: DockSettings = {
   iconSize: 'estandar',
   showHoverLabels: true,
   showVolumeControl: true,
+  showDndControl: true,
   showPhoneLink: true,
 }

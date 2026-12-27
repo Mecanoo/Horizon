@@ -3,6 +3,7 @@ import { motion } from 'framer-motion'
 import { Disc3, Minus, Music2, Pause, Play, Plus, RefreshCw, SkipBack, SkipForward } from 'lucide-react'
 import { useEffect, useRef } from 'react'
 import type { LrcLine, LyricsResult } from '../hooks/useLyrics'
+import { MediaScrubber } from './MediaScrubber'
 
 export interface MediaState {
   has_session: boolean
@@ -25,14 +26,8 @@ interface Props {
   offsetSecs: number
   setOffsetSecs: React.Dispatch<React.SetStateAction<number>>
   onReloadLyrics: () => void
+  onSeek: (targetSecs: number) => void
   isActiveView: boolean
-}
-
-function formatTime(secs: number): string {
-  if (!Number.isFinite(secs) || secs < 0) return '0:00'
-  const m = Math.floor(secs / 60)
-  const s = Math.floor(secs % 60)
-  return `${m}:${s.toString().padStart(2, '0')}`
 }
 
 export function MusicLyricsTab({
@@ -45,6 +40,7 @@ export function MusicLyricsTab({
   offsetSecs,
   setOffsetSecs,
   onReloadLyrics,
+  onSeek,
   isActiveView,
 }: Props) {
   const lyricsScrollRef = useRef<HTMLDivElement | null>(null)
@@ -104,9 +100,6 @@ export function MusicLyricsTab({
     )
   }
 
-  const progress =
-    media.duration_secs > 0 ? Math.min(100, (smoothPos / media.duration_secs) * 100) : 0
-
   return (
     <div className="flex h-full flex-col gap-3">
       {/* Album-tinted Optical Player */}
@@ -139,19 +132,13 @@ export function MusicLyricsTab({
             {media.artist || 'Artista desconocido'}
           </div>
 
-          <div className="mt-2.5 flex items-center gap-2">
-            <span className="font-mono-chip text-[10px] tabular-nums text-white/50">
-              {formatTime(smoothPos)}
-            </span>
-            <div className="h-[3px] flex-1 overflow-hidden rounded-full bg-white/15">
-              <div
-                className="h-full rounded-full bg-white shadow-[0_0_8px_rgba(255,255,255,0.6)] transition-all duration-200"
-                style={{ width: `${progress}%` }}
-              />
-            </div>
-            <span className="font-mono-chip text-[10px] tabular-nums text-white/50">
-              {formatTime(media.duration_secs)}
-            </span>
+          <div className="mt-1.5">
+            <MediaScrubber
+              positionSecs={smoothPos}
+              durationSecs={media.duration_secs}
+              onSeek={onSeek}
+              compact
+            />
           </div>
         </div>
 
@@ -257,13 +244,14 @@ export function MusicLyricsTab({
                   <motion.div
                     key={`${line.time}-${i}`}
                     data-line-index={i}
+                    onClick={() => onSeek(line.time)}
                     animate={{
                       scale: isActive ? 1.03 : 1,
                       opacity: isActive ? 1 : distance === 1 ? 0.55 : isPast ? 0.22 : 0.34,
                       filter: isActive ? 'blur(0px)' : distance >= 3 ? 'blur(1px)' : 'blur(0px)',
                     }}
                     transition={{ type: 'spring', stiffness: 300, damping: 24 }}
-                    className={`px-3 text-pretty leading-snug ${
+                    className={`cursor-pointer rounded-xl px-3 py-0.5 text-pretty leading-snug transition-colors hover:bg-white/[0.04] hover:opacity-100 ${
                       isActive
                         ? 'font-display text-[15.5px] font-semibold tracking-tight text-white'
                         : 'text-[12.5px] font-medium text-white/80'

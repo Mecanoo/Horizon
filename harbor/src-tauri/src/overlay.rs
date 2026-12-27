@@ -9,28 +9,30 @@ use tauri::{
 
 #[cfg(windows)]
 use windows::Win32::{
-    Foundation::{BOOL, HWND, LPARAM, RECT},
+    Foundation::{BOOL, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
     UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN},
     UI::WindowsAndMessaging::{
         AllowSetForegroundWindow, BringWindowToTop, EnumWindows, FindWindowW, GetClassNameW,
-        GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowLongW, SetWindowPos, ASFW_ANY,
-        GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_CAPTION,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetCursorPos, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow,
+        SetWindowLongW, SetWindowPos, ASFW_ANY, GWL_EXSTYLE, GWL_STYLE, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_CAPTION,
+        WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     },
 };
 
-pub const DEFAULT_WINDOW_WIDTH: f64 = 1280.0;
-pub const WINDOW_HEIGHT: f64 = 480.0;
+pub const DEFAULT_WINDOW_WIDTH: f64 = 1360.0;
+pub const WINDOW_HEIGHT: f64 = 590.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct HitBounds {
     pub dock_w: f64,
     pub dock_h: f64,
     pub panel_open: bool,
+    pub panel_is_hover: bool,
     pub panel_w: f64,
     pub panel_h: f64,
     pub panel_offset_x: f64,
@@ -43,6 +45,7 @@ impl Default for HitBounds {
             dock_w: 420.0,
             dock_h: 72.0,
             panel_open: false,
+            panel_is_hover: false,
             panel_w: 0.0,
             panel_h: 0.0,
             panel_offset_x: 0.0,
@@ -55,6 +58,7 @@ static HIT_BOUNDS: Mutex<HitBounds> = Mutex::new(HitBounds {
     dock_w: 420.0,
     dock_h: 72.0,
     panel_open: false,
+    panel_is_hover: false,
     panel_w: 0.0,
     panel_h: 0.0,
     panel_offset_x: 0.0,
@@ -82,7 +86,7 @@ pub fn position_bottom_center(window: &WebviewWindow) {
         let mon_size = monitor.size();
         let mon_pos = monitor.position();
         let mon_logical_w = (mon_size.width as f64) / scale;
-        let width = mon_logical_w.min(1360.0).max(800.0);
+        let width = mon_logical_w.min(1520.0).max(800.0);
 
         if let Ok(mut b) = HIT_BOUNDS.lock() {
             b.win_w = width;
@@ -116,6 +120,86 @@ pub fn apply_tool_window_style(window: &WebviewWindow) {
 
 #[cfg(not(windows))]
 pub fn apply_tool_window_style(_window: &WebviewWindow) {}
+
+/// Directly synchronizes Win32 `WS_EX_LAYERED | WS_EX_TRANSPARENT` click-through state against the
+/// actual OS `GWL_EXSTYLE` (preserving `WS_EX_TOOLWINDOW`), eliminating `tao` async/cache desync.
+#[cfg(windows)]
+pub fn enforce_click_through(window: &WebviewWindow, ignore: bool) {
+    if let Ok(hwnd_raw) = window.hwnd() {
+        let hwnd = HWND(hwnd_raw.0);
+        unsafe {
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            let desired = if ignore {
+                (ex | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_TOOLWINDOW.0)
+                    & !(WS_EX_APPWINDOW.0)
+            } else {
+                ((ex & !(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0)) | WS_EX_TOOLWINDOW.0)
+                    & !(WS_EX_APPWINDOW.0)
+            };
+            if desired != ex {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, desired as i32);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn enforce_click_through(window: &WebviewWindow, ignore: bool) {
+    let _ = window.set_ignore_cursor_events(ignore);
+}
+
+#[cfg(windows)]
+fn cursor_and_window_rect(window: &WebviewWindow) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let hwnd_raw = window.hwnd().ok()?;
+    let hwnd = HWND(hwnd_raw.0);
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() {
+            return None;
+        }
+        let w = (rect.right - rect.left) as f64;
+        let h = (rect.bottom - rect.top) as f64;
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        Some((
+            pt.x as f64,
+            pt.y as f64,
+            rect.left as f64,
+            rect.top as f64,
+            w,
+            h,
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn cursor_and_window_rect(window: &WebviewWindow) -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let cursor = window.cursor_position().ok()?;
+    let pos = window.outer_position().ok()?;
+    let size = window.outer_size().ok()?;
+    Some((
+        cursor.x,
+        cursor.y,
+        pos.x as f64,
+        pos.y as f64,
+        size.width as f64,
+        size.height as f64,
+    ))
+}
 
 /// Tells Edge WebView2 to aggressively trim V8 heap, image caches, and idle compositor memory.
 #[cfg(windows)]
@@ -460,7 +544,6 @@ pub fn force_reveal_now(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
         if let Some(window) = handle.get_webview_window("main") {
-            let _ = window.set_ignore_cursor_events(false);
             let _ = window.show();
             reinforce_topmost(&window);
             let _ = handle.emit("dock-visibility", true);
@@ -669,9 +752,10 @@ fn is_dock_overlapped(window: &WebviewWindow, dock_w: f64, dock_h: f64) -> bool 
 /// dynamic click-through hit-testing, and native taskbar suppression.
 pub fn start_dock_watcher(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
-        let mut last_ignore: Option<bool> = None;
         let mut last_visible: Option<bool> = None;
         let mut last_active_hover: Option<Instant> = None;
+        let mut hover_outside_since: Option<Instant> = None;
+        let mut was_inside_dock = false;
         let mut cached_fullscreen = false;
         let mut cached_overlapped = false;
         let mut tick: u32 = 0;
@@ -685,6 +769,7 @@ pub fn start_dock_watcher(app: AppHandle) {
                 continue;
             };
             if !window.is_visible().unwrap_or(false) {
+                enforce_click_through(&window, true);
                 continue;
             }
 
@@ -696,27 +781,37 @@ pub fn start_dock_watcher(app: AppHandle) {
             let bounds = HIT_BOUNDS.lock().map(|g| *g).unwrap_or_default();
             let scale = window.scale_factor().unwrap_or(1.0);
 
-            let (Ok(cursor), Ok(pos)) = (window.cursor_position(), window.outer_position()) else {
+            let Some((cursor_x, cursor_y, rect_left, rect_top, rect_w, rect_h)) =
+                cursor_and_window_rect(&window)
+            else {
+                // Fail-safe: never leave the transparent canvas capturing Windows clicks
+                enforce_click_through(&window, true);
                 continue;
             };
-            let lx = (cursor.x - pos.x as f64) / scale;
-            let ly = (cursor.y - pos.y as f64) / scale;
 
-            let cx = bounds.win_w / 2.0;
-            let dock_half_w = (bounds.dock_w / 2.0) + 12.0;
-            let dock_top_y = WINDOW_HEIGHT - bounds.dock_h - 16.0;
+            let win_w = rect_w / scale;
+            let win_h = rect_h / scale;
+            let lx = (cursor_x - rect_left) / scale;
+            let ly = (cursor_y - rect_top) / scale;
+
+            let cx = win_w / 2.0;
+            let dock_half_w = (bounds.dock_w / 2.0) + 6.0;
+            let dock_top_y = (win_h - bounds.dock_h - 12.0).max(0.0);
 
             let in_dock = lx >= cx - dock_half_w
                 && lx <= cx + dock_half_w
                 && ly >= dock_top_y
-                && ly <= WINDOW_HEIGHT;
+                && ly <= win_h;
 
             let in_panel = if bounds.panel_open {
                 let pcx = cx + bounds.panel_offset_x;
-                let phw = (bounds.panel_w / 2.0) + 14.0;
-                let panel_bottom = WINDOW_HEIGHT - bounds.dock_h - 10.0;
-                let panel_top = (panel_bottom - bounds.panel_h - 20.0).max(0.0);
-                lx >= pcx - phw && lx <= pcx + phw && ly >= panel_top && ly <= WINDOW_HEIGHT
+                let phw = (bounds.panel_w / 2.0) + 6.0;
+                let panel_bottom = win_h - bounds.dock_h - 10.0;
+                let panel_top = (panel_bottom - bounds.panel_h - 8.0).max(0.0);
+                lx >= pcx - phw
+                    && lx <= pcx + phw
+                    && ly >= panel_top
+                    && ly <= panel_bottom + 14.0
             } else {
                 false
             };
@@ -728,14 +823,15 @@ pub fn start_dock_watcher(app: AppHandle) {
                 let mon_bottom = (mon_pos.y + mon_size.height as i32) as f64;
                 let mon_left = mon_pos.x as f64;
                 let mon_right = (mon_pos.x + mon_size.width as i32) as f64;
-                cursor.x >= mon_left
-                    && cursor.x <= mon_right
-                    && cursor.y >= mon_bottom - (4.0 * scale)
-                    && cursor.y <= mon_bottom + 2.0
+                cursor_x >= mon_left
+                    && cursor_x <= mon_right
+                    && cursor_y >= mon_bottom - (4.0 * scale)
+                    && cursor_y <= mon_bottom + 2.0
             } else {
-                ly >= WINDOW_HEIGHT - 4.0 && ly <= WINDOW_HEIGHT + 2.0
+                ly >= win_h - 4.0 && ly <= win_h + 2.0
             };
 
+            let modal_panel_open = bounds.panel_open && !bounds.panel_is_hover;
             let currently_visible = last_visible.unwrap_or(true);
             if at_bottom_edge || (currently_visible && (in_dock || in_panel)) {
                 last_active_hover = Some(Instant::now());
@@ -763,7 +859,7 @@ pub fn start_dock_watcher(app: AppHandle) {
 
                 cached_overlapped = if SMART_AUTO_HIDE.load(Ordering::Relaxed)
                     && !cached_fullscreen
-                    && !bounds.panel_open
+                    && !modal_panel_open
                     && !at_bottom_edge
                     && !within_grace
                 {
@@ -782,13 +878,50 @@ pub fn start_dock_watcher(app: AppHandle) {
 
             let should_show = if cached_fullscreen {
                 false
-            } else if bounds.panel_open || !SMART_AUTO_HIDE.load(Ordering::Relaxed) {
+            } else if modal_panel_open || !SMART_AUTO_HIDE.load(Ordering::Relaxed) {
                 true
             } else if at_bottom_edge || within_grace {
                 true
             } else {
                 !cached_overlapped
             };
+
+            if !should_show {
+                hover_outside_since = None;
+                if bounds.panel_is_hover {
+                    if let Ok(mut b) = HIT_BOUNDS.lock() {
+                        if b.panel_is_hover {
+                            b.panel_open = false;
+                            b.panel_is_hover = false;
+                        }
+                    }
+                }
+            } else if bounds.panel_open && bounds.panel_is_hover {
+                if in_dock || in_panel {
+                    hover_outside_since = None;
+                } else if hover_outside_since
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    >= Duration::from_millis(220)
+                {
+                    if let Ok(mut b) = HIT_BOUNDS.lock() {
+                        if b.panel_is_hover {
+                            b.panel_open = false;
+                            b.panel_is_hover = false;
+                        }
+                    }
+                    let _ = app.emit("dock-clear-hover", ());
+                    hover_outside_since = None;
+                }
+            } else {
+                hover_outside_since = None;
+            }
+
+            let inside_now = should_show && (in_dock || in_panel);
+            if was_inside_dock && !inside_now && !modal_panel_open {
+                let _ = app.emit("dock-clear-hover", ());
+            }
+            was_inside_dock = inside_now;
 
             if last_visible != Some(should_show) {
                 last_visible = Some(should_show);
@@ -800,13 +933,8 @@ pub fn start_dock_watcher(app: AppHandle) {
                 reinforce_topmost(&window);
             }
 
-            let capture_mouse = should_show && (in_dock || in_panel);
-            let ignore = !capture_mouse;
-
-            if last_ignore != Some(ignore) {
-                let _ = window.set_ignore_cursor_events(ignore);
-                last_ignore = Some(ignore);
-            }
+            let capture_mouse = inside_now;
+            enforce_click_through(&window, !capture_mouse);
         }
     });
 }
@@ -896,6 +1024,7 @@ pub fn update_hit_bounds(
     dock_w: f64,
     dock_h: f64,
     panel_open: bool,
+    panel_is_hover: Option<bool>,
     panel_w: f64,
     panel_h: f64,
     panel_offset_x: f64,
@@ -905,6 +1034,7 @@ pub fn update_hit_bounds(
         b.dock_w = dock_w.max(120.0);
         b.dock_h = dock_h.max(48.0);
         b.panel_open = panel_open;
+        b.panel_is_hover = panel_open && panel_is_hover.unwrap_or(false);
         b.panel_w = panel_w;
         b.panel_h = panel_h;
         b.panel_offset_x = panel_offset_x;

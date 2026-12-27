@@ -98,3 +98,65 @@ export function playNotificationSound(
   osc1.stop(now + 0.32)
   osc2.stop(now + 0.32)
 }
+
+export function playIncomingCallSound(volumePercent = 55) {
+  const ctx = getAudioContext()
+  if (!ctx) return
+
+  const vol = Math.max(0.02, Math.min(1, volumePercent / 100)) * 0.24
+  const now = ctx.currentTime
+
+  // Two airy optical glass triplets (G5 -> B5 -> D6)
+  const pulses = [0, 0.42]
+  const freqs = [784.0, 987.77, 1174.66]
+
+  for (const offset of pulses) {
+    freqs.forEach((freq, idx) => {
+      const start = now + offset + idx * 0.08
+      const osc = ctx.createOscillator()
+      const g = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, start)
+
+      g.gain.setValueAtTime(0.0001, start)
+      g.gain.linearRampToValueAtTime(vol, start + 0.015)
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.28)
+
+      osc.connect(g)
+      g.connect(ctx.destination)
+      osc.start(start)
+      osc.stop(start + 0.3)
+    })
+  }
+}
+
+export function playTimerCompleteSound(volumePercent = 60) {
+  const ctx = getAudioContext()
+  if (!ctx) return
+
+  const vol = Math.max(0.03, Math.min(1, volumePercent / 100)) * 0.28
+  const now = ctx.currentTime
+
+  // Three crisp optical glass alarm pulses (C6 -> E6 -> G6)
+  const pulses = [0, 0.42, 0.84]
+  const freqs = [1046.5, 1318.51, 1567.98]
+
+  for (const offset of pulses) {
+    freqs.forEach((freq, idx) => {
+      const start = now + offset + idx * 0.065
+      const osc = ctx.createOscillator()
+      const g = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.setValueAtTime(freq, start)
+
+      g.gain.setValueAtTime(0.0001, start)
+      g.gain.linearRampToValueAtTime(vol, start + 0.012)
+      g.gain.exponentialRampToValueAtTime(0.0001, start + 0.26)
+
+      osc.connect(g)
+      g.connect(ctx.destination)
+      osc.start(start)
+      osc.stop(start + 0.28)
+    })
+  }
+}

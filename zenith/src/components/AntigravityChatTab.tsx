@@ -1,52 +1,169 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { motion } from 'framer-motion'
-import { Check, Copy, Monitor, RotateCcw, Sparkles, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { AnimatePresence, motion } from 'framer-motion'
+import {
+  Activity,
+  AlertTriangle,
+  AppWindow,
+  ArrowUp,
+  Brain,
+  Check,
+  Clipboard,
+  Copy,
+  Cpu,
+  Eye,
+  FileText,
+  FolderSearch,
+  Globe,
+  Languages,
+  Mic,
+  MicOff,
+  Monitor,
+  Moon,
+  Music,
+  Power,
+  RotateCw,
+  Settings,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  SquarePen,
+  Terminal,
+  Timer,
+  Volume2,
+  VolumeX,
+  X,
+  Zap,
+} from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import {
+  type ActionIconKind,
+  type AgyEventPayload,
+  type AgyLiveState,
+  type AgyMode,
+  type ChatActionRecord,
+  type HorizonActionResult,
+  type PcContextPreview,
+  QUICK_SUGGESTIONS,
+  type ScreenCaptureResult,
+  type SharedAgyChat,
+  type SharedAgyMessage,
+  type SuggestionIconKey,
+  type ToolIconKind,
+  getActionIconKind,
+  getToolIconKind,
+  normalizeLoadedMessages,
+  parseHorizonActions,
+  useVoiceDictation,
+} from '../utils/agyAssistant'
+import { readPersistentItem } from '../utils/persistentStore'
 
-interface ChatMessage {
-  id: string
-  role: 'user' | 'assistant' | 'error'
-  text: string
-  preview?: string
-}
-
-interface ScreenCaptureResult {
-  path: string
-  preview: string
-}
-
-interface AgyEventPayload {
-  kind: 'init' | 'delta' | 'done' | 'error'
-  conversation_id?: string | null
-  text?: string | null
-  error?: string | null
+export interface TimerActionBridge {
+  type: 'timer_start' | 'timer_pause' | 'timer_stop'
+  seconds?: number
+  label?: string
 }
 
 interface Props {
   model: string
+  mediaSummary?: string
+  timerSummary?: string
+  isActiveView?: boolean
   onStreamingChange?: (streaming: boolean) => void
+  onStatusChange?: (status: string | null) => void
   onCaptureGuard?: (capturing: boolean) => void
+  onTimerAction?: (action: TimerActionBridge) => void
 }
 
-const CHAT_STORAGE_KEY = 'freenusa_agy_chat_v1'
+const LEGACY_CHAT_KEY = 'freenusa_agy_chat_v1'
+const PREFS_STORAGE_KEY = 'horizon_agy_prefs_v1'
 
-function loadSavedChat(): { messages: ChatMessage[]; conversationId: string | null } {
+function loadPrefs(): {
+  mode: AgyMode
+  includeContext: boolean
+  includeClipboard: boolean
+  autoApprove: boolean
+} {
+  const saved = readPersistentItem<{
+    mode?: AgyMode
+    includeContext?: boolean
+    includeClipboard?: boolean
+    autoApprove?: boolean
+  }>(PREFS_STORAGE_KEY)
+  return {
+    mode: saved?.mode === 'deep' ? 'deep' : 'fast',
+    includeContext: saved?.includeContext ?? true,
+    includeClipboard: saved?.includeClipboard ?? false,
+    autoApprove: saved?.autoApprove ?? true,
+  }
+}
+
+function savePrefs(prefs: {
+  mode: AgyMode
+  includeContext: boolean
+  includeClipboard: boolean
+  autoApprove: boolean
+}) {
   try {
-    const raw = localStorage.getItem(CHAT_STORAGE_KEY)
-    if (!raw) return { messages: [], conversationId: null }
-    const parsed = JSON.parse(raw) as {
-      messages?: ChatMessage[]
-      conversationId?: string | null
-    }
-    return {
-      messages: Array.isArray(parsed.messages) ? parsed.messages.slice(-60) : [],
-      conversationId: typeof parsed.conversationId === 'string' ? parsed.conversationId : null,
-    }
+    localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs))
   } catch {
-    return { messages: [], conversationId: null }
+    // Ignore
+  }
+}
+
+function ToolStatusIcon({ kind }: { kind: ToolIconKind }) {
+  switch (kind) {
+    case 'terminal':
+      return <Terminal className="h-3 w-3" />
+    case 'web':
+      return <Globe className="h-3 w-3" />
+    case 'vision':
+      return <Eye className="h-3 w-3" />
+    case 'files':
+      return <FolderSearch className="h-3 w-3" />
+    default:
+      return <Sparkles className="h-3 w-3" />
+  }
+}
+
+function ActionIcon({ kind }: { kind: ActionIconKind }) {
+  switch (kind) {
+    case 'volume':
+      return <Volume2 className="h-3 w-3" />
+    case 'mute':
+      return <VolumeX className="h-3 w-3" />
+    case 'dnd':
+      return <Moon className="h-3 w-3" />
+    case 'media':
+      return <Music className="h-3 w-3" />
+    case 'timer':
+      return <Timer className="h-3 w-3" />
+    case 'app':
+      return <AppWindow className="h-3 w-3" />
+    case 'close':
+      return <X className="h-3 w-3" />
+    case 'copy':
+      return <Clipboard className="h-3 w-3" />
+    case 'power':
+      return <Power className="h-3 w-3" />
+    default:
+      return <Settings className="h-3 w-3" />
+  }
+}
+
+function SuggestionIcon({ kind }: { kind: SuggestionIconKey }) {
+  switch (kind) {
+    case 'window':
+      return <AppWindow className="h-3.5 w-3.5" />
+    case 'languages':
+      return <Languages className="h-3.5 w-3.5" />
+    case 'fileText':
+      return <FileText className="h-3.5 w-3.5" />
+    case 'activity':
+      return <Activity className="h-3.5 w-3.5" />
   }
 }
 
@@ -71,7 +188,11 @@ function CodeBlock({ className, children }: { className?: string; children: Reac
           onClick={handleCopy}
           className="flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-white/55 transition hover:bg-white/10 hover:text-white"
         >
-          {copied ? <Check className="h-2.5 w-2.5 text-[#34D399]" /> : <Copy className="h-2.5 w-2.5" />}
+          {copied ? (
+            <Check className="h-2.5 w-2.5" style={{ color: 'var(--win-accent-light)' }} />
+          ) : (
+            <Copy className="h-2.5 w-2.5" />
+          )}
           {copied ? 'Copiado' : 'Copiar'}
         </button>
       </div>
@@ -84,7 +205,7 @@ function CodeBlock({ className, children }: { className?: string; children: Reac
 
 function MarkdownMessage({ content }: { content: string }) {
   return (
-    <div className="space-y-1.5 text-[12.5px] leading-relaxed text-white/90">
+    <div className="space-y-1.5 text-[12.5px] leading-relaxed text-white/92">
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
         components={{
@@ -156,327 +277,1216 @@ function MarkdownMessage({ content }: { content: string }) {
   )
 }
 
-export function AntigravityChatTab({ model, onStreamingChange, onCaptureGuard }: Props) {
-  const [initial] = useState(loadSavedChat)
-  const [messages, setMessages] = useState<ChatMessage[]>(initial.messages)
+function ActionChips({
+  msgId,
+  actions,
+  onConfirm,
+  onCancel,
+}: {
+  msgId: string
+  actions: ChatActionRecord[]
+  onConfirm: (msgId: string, act: ChatActionRecord) => void
+  onCancel: (msgId: string, actionId: string) => void
+}) {
+  if (actions.length === 0) return null
+
+  return (
+    <div className="flex flex-wrap gap-1.5 pt-1">
+      {actions.map((act) => {
+        const iconKind = getActionIconKind(act.payload)
+
+        if (act.status === 'done') {
+          return (
+            <motion.span
+              key={act.id}
+              initial={{ opacity: 0, scale: 0.92 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 24 }}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[#34D399]/30 bg-[#34D399]/10 px-2.5 py-1 text-[10.5px] font-medium text-[#34D399] shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
+            >
+              <ActionIcon kind={iconKind} />
+              <span>{act.summary ?? act.label}</span>
+              <Check className="h-2.5 w-2.5 opacity-90" />
+            </motion.span>
+          )
+        }
+
+        if (act.status === 'cancelled') {
+          return (
+            <span
+              key={act.id}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-2.5 py-1 text-[10.5px] text-white/40 line-through"
+            >
+              <ActionIcon kind={iconKind} />
+              {act.label}
+            </span>
+          )
+        }
+
+        if (act.status === 'error') {
+          return (
+            <span
+              key={act.id}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-red-400/25 bg-red-500/12 px-2.5 py-1 text-[10.5px] text-red-200"
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              {act.summary ?? 'Error'}
+            </span>
+          )
+        }
+
+        if (act.status === 'confirm') {
+          return (
+            <motion.div
+              key={act.id}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="flex items-center gap-2 rounded-xl border border-amber-400/30 bg-amber-500/[0.09] px-2.5 py-1.5 text-[11px] shadow-[inset_0_1px_0_rgba(255,255,255,0.1)]"
+            >
+              <span className="flex items-center gap-1.5 font-medium text-amber-100">
+                <span className="text-amber-300">
+                  <ActionIcon kind={iconKind} />
+                </span>
+                {act.label}
+              </span>
+              <div className="flex items-center gap-1 pl-1">
+                <button
+                  type="button"
+                  onClick={() => onConfirm(msgId, act)}
+                  className="cursor-pointer rounded-lg bg-amber-400/90 px-2 py-0.5 text-[10px] font-semibold text-[#0B0C10] transition hover:bg-amber-300"
+                >
+                  Ejecutar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onCancel(msgId, act.id)}
+                  className="cursor-pointer rounded-lg border border-white/12 bg-white/[0.06] px-2 py-0.5 text-[10px] text-white/70 transition hover:bg-white/12 hover:text-white"
+                >
+                  Cancelar
+                </button>
+              </div>
+            </motion.div>
+          )
+        }
+
+        return (
+          <span
+            key={act.id}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/12 bg-white/[0.06] px-2.5 py-1 text-[10.5px] text-white/70"
+          >
+            <ActionIcon kind={iconKind} />
+            {act.label}…
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+export function AntigravityChatTab({
+  model,
+  mediaSummary,
+  timerSummary,
+  isActiveView = false,
+  onStreamingChange,
+  onStatusChange,
+  onCaptureGuard,
+  onTimerAction,
+}: Props) {
+  const [initialPrefs] = useState(loadPrefs)
+  const [messages, setMessages] = useState<SharedAgyMessage[]>([])
+  const [conversationId, setConversationId] = useState<string | null>(null)
+  const [mode, setMode] = useState<AgyMode>(initialPrefs.mode)
+  const [includeContext, setIncludeContext] = useState(initialPrefs.includeContext)
+  const [includeClipboard, setIncludeClipboard] = useState(initialPrefs.includeClipboard)
+  const [autoApprove, setAutoApprove] = useState(initialPrefs.autoApprove)
   const [input, setInput] = useState('')
   const [attachment, setAttachment] = useState<ScreenCaptureResult | null>(null)
   const [capturing, setCapturing] = useState(false)
-  const [conversationId, setConversationId] = useState<string | null>(initial.conversationId)
   const [isStreaming, setIsStreaming] = useState(false)
+  const [liveStatus, setLiveStatus] = useState<string | null>(null)
+  const [liveTool, setLiveTool] = useState<string | null>(null)
+  const [elapsedSec, setElapsedSec] = useState(0)
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null)
+  const [pcPreview, setPcPreview] = useState<PcContextPreview | null>(null)
+  const [optionsOpen, setOptionsOpen] = useState(false)
+
   const scrollRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const optionsMenuRef = useRef<HTMLDivElement | null>(null)
+  const rawBufferRef = useRef<string>('')
+  const chatVersionRef = useRef<number>(0)
+  const hydratedRef = useRef<boolean>(false)
+  const isStreamingRef = useRef<boolean>(false)
+  const convIdRef = useRef<string | null>(null)
+  const modeRef = useRef<AgyMode>(initialPrefs.mode)
+  const streamStartRef = useRef<number | null>(null)
+  const executedActionsRef = useRef<Set<string>>(new Set())
+  const onTimerActionRef = useRef(onTimerAction)
+  onTimerActionRef.current = onTimerAction
+
+  convIdRef.current = conversationId
+  modeRef.current = mode
+  isStreamingRef.current = isStreaming
+
+  const voice = useVoiceDictation((transcript) => {
+    setInput(transcript)
+  })
+
+  useEffect(() => {
+    savePrefs({ mode, includeContext, includeClipboard, autoApprove })
+  }, [mode, includeContext, includeClipboard, autoApprove])
+
+  useEffect(() => {
+    if (!optionsOpen) return
+    const handlePointerDown = (e: PointerEvent) => {
+      if (optionsMenuRef.current && !optionsMenuRef.current.contains(e.target as Node)) {
+        setOptionsOpen(false)
+      }
+    }
+    window.addEventListener('pointerdown', handlePointerDown)
+    return () => window.removeEventListener('pointerdown', handlePointerDown)
+  }, [optionsOpen])
 
   useEffect(() => {
     onStreamingChange?.(isStreaming)
   }, [isStreaming, onStreamingChange])
 
   useEffect(() => {
-    try {
-      // Strip base64 previews when persisting to localStorage to stay lightweight
-      const compact = messages.slice(-60).map(({ preview: _p, ...rest }) => rest)
-      localStorage.setItem(
-        CHAT_STORAGE_KEY,
-        JSON.stringify({ messages: compact, conversationId }),
-      )
-    } catch {
-      // Ignore storage quota errors
+    onStatusChange?.(liveStatus)
+  }, [liveStatus, onStatusChange])
+
+  useEffect(() => {
+    if (!isStreaming) {
+      streamStartRef.current = null
+      setElapsedSec(0)
+      setLiveTool(null)
+      return
     }
-  }, [messages, conversationId])
+    const startedAt = streamStartRef.current ?? Date.now()
+    streamStartRef.current = startedAt
+    setElapsedSec(Math.max(0, (Date.now() - startedAt) / 1000))
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.max(0, (Date.now() - startedAt) / 1000))
+    }, 200)
+    return () => window.clearInterval(timer)
+  }, [isStreaming])
+
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 84)}px`
+  }, [input])
+
+  const persistSharedChat = useCallback(
+    (nextMessages: SharedAgyMessage[], nextConvId: string | null, nextMode: AgyMode) => {
+      if (!hydratedRef.current) return
+      const nextVersion = Math.max(Date.now(), chatVersionRef.current + 1)
+      chatVersionRef.current = nextVersion
+      const compact = nextMessages.slice(-60).map(({ preview: _p, ...rest }) => rest)
+      void invoke<number>('save_shared_agy_chat', {
+        chat: {
+          version: nextVersion,
+          conversation_id: nextConvId,
+          mode: nextMode,
+          messages: compact,
+        },
+      }).catch(() => {})
+    },
+    [],
+  )
+
+  const syncFromDisk = useCallback(
+    async (allowMigration: boolean) => {
+      if (isStreamingRef.current) return
+      try {
+        const shared = await invoke<SharedAgyChat>('load_shared_agy_chat')
+        if (shared && shared.version > chatVersionRef.current) {
+          chatVersionRef.current = shared.version
+          setMessages(
+            Array.isArray(shared.messages) ? normalizeLoadedMessages(shared.messages.slice(-60)) : [],
+          )
+          const nextCid = shared.conversation_id ?? null
+          setConversationId(nextCid)
+          convIdRef.current = nextCid
+          if (shared.mode === 'fast' || shared.mode === 'deep') {
+            setMode(shared.mode)
+            modeRef.current = shared.mode
+          }
+          hydratedRef.current = true
+          return
+        }
+        if (!hydratedRef.current) {
+          if (allowMigration) {
+            const legacy = readPersistentItem<{
+              messages?: SharedAgyMessage[]
+              conversationId?: string | null
+            }>(LEGACY_CHAT_KEY)
+            if (legacy?.messages?.length) {
+              const legacyCid = legacy.conversationId ?? null
+              setMessages(legacy.messages.slice(-60))
+              setConversationId(legacyCid)
+              convIdRef.current = legacyCid
+              hydratedRef.current = true
+              persistSharedChat(legacy.messages.slice(-60), legacyCid, modeRef.current)
+              return
+            }
+          }
+          hydratedRef.current = true
+        }
+      } catch {
+        hydratedRef.current = true
+      }
+    },
+    [persistSharedChat],
+  )
+
+  useEffect(() => {
+    void syncFromDisk(true)
+  }, [syncFromDisk])
+
+  useEffect(() => {
+    if (!isActiveView) return
+    let active = true
+    let warmTimer: number | null = null
+
+    void invoke<PcContextPreview>('get_pc_context_preview')
+      .then((p) => {
+        if (active) setPcPreview(p)
+      })
+      .catch(() => {})
+
+    void (async () => {
+      await syncFromDisk(false)
+      const live = await invoke<AgyLiveState>('get_agy_live_state').catch(() => null)
+      if (!active) return
+      if (live?.streaming) {
+        if (live.conversation_id) {
+          setConversationId(live.conversation_id)
+          convIdRef.current = live.conversation_id
+        }
+        streamStartRef.current = live.started_at_ms ?? Date.now()
+        rawBufferRef.current = live.partial_text ?? ''
+        setLiveStatus(live.status ?? 'Pensando…')
+        setLiveTool(live.tool ?? null)
+        setIsStreaming(true)
+        const parsed = live.partial_text ? parseHorizonActions(live.partial_text) : null
+        setMessages((prev) => {
+          const last = prev[prev.length - 1]
+          if (last && last.role === 'assistant') {
+            return parsed ? [...prev.slice(0, -1), { ...last, text: parsed.cleanText }] : prev
+          }
+          return [
+            ...prev,
+            { id: `a-${Date.now()}`, role: 'assistant', text: parsed ? parsed.cleanText : '' },
+          ]
+        })
+        return
+      }
+      warmTimer = window.setTimeout(() => {
+        if (!isStreamingRef.current) {
+          void invoke('warm_agy_worker', {
+            conversationId: convIdRef.current,
+            model: model.trim() ? model.trim() : null,
+            mode,
+            autoApprove,
+          }).catch(() => {})
+        }
+      }, 120)
+    })()
+
+    const poll = window.setInterval(() => {
+      void syncFromDisk(false)
+    }, 2500)
+    return () => {
+      active = false
+      if (warmTimer !== null) window.clearTimeout(warmTimer)
+      window.clearInterval(poll)
+    }
+  }, [isActiveView, conversationId, model, mode, autoApprove, syncFromDisk])
+
+  const updateActionRecord = useCallback(
+    (msgId: string, actionId: string, patch: Partial<ChatActionRecord>) => {
+      setMessages((prev) => {
+        const next = prev.map((m) => {
+          if (m.id !== msgId || !m.actions) return m
+          return {
+            ...m,
+            actions: m.actions.map((a) => (a.id === actionId ? { ...a, ...patch } : a)),
+          }
+        })
+        persistSharedChat(next, convIdRef.current, modeRef.current)
+        return next
+      })
+    },
+    [persistSharedChat],
+  )
+
+  const executeSingleAction = useCallback(
+    async (msgId: string, act: ChatActionRecord) => {
+      const kind = String(act.payload.type ?? '')
+      if (kind === 'timer_start' || kind === 'timer_pause' || kind === 'timer_stop') {
+        const secs = Number(act.payload.seconds ?? 300)
+        const label = typeof act.payload.label === 'string' ? act.payload.label : undefined
+        onTimerActionRef.current?.({
+          type: kind,
+          seconds: Number.isFinite(secs) ? secs : 300,
+          label,
+        })
+      }
+      if (kind === 'copy_text' && typeof act.payload.text === 'string') {
+        void navigator.clipboard?.writeText(act.payload.text).catch(() => {})
+      }
+      try {
+        const res = await invoke<HorizonActionResult>('execute_horizon_action', {
+          action: act.payload,
+        })
+        updateActionRecord(msgId, act.id, {
+          status: 'done',
+          summary: res.summary || act.label,
+        })
+      } catch (err) {
+        updateActionRecord(msgId, act.id, {
+          status: 'error',
+          summary: String(err),
+        })
+      }
+    },
+    [updateActionRecord],
+  )
+
+  const executeSingleActionRef = useRef(executeSingleAction)
+  executeSingleActionRef.current = executeSingleAction
 
   useEffect(() => {
     const unlistenPromise = listen<AgyEventPayload>('agy-event', (event) => {
       const payload = event.payload
       if (payload.conversation_id) {
         setConversationId(payload.conversation_id)
+        convIdRef.current = payload.conversation_id
       }
 
-      if (payload.kind === 'delta' && payload.text) {
+      if (payload.kind === 'status' && payload.text) {
+        setLiveStatus(payload.text)
+        setLiveTool(payload.tool ?? null)
+      } else if (payload.kind === 'delta' && payload.text) {
+        setLiveStatus(null)
+        setLiveTool(null)
+        rawBufferRef.current += payload.text
+        const parsed = parseHorizonActions(rawBufferRef.current)
         setMessages((prev) => {
           const last = prev[prev.length - 1]
           if (last && last.role === 'assistant') {
-            return [...prev.slice(0, -1), { ...last, text: last.text + payload.text }]
+            return [...prev.slice(0, -1), { ...last, text: parsed.cleanText }]
           }
-          return [...prev, { id: `a-${Date.now()}`, role: 'assistant', text: payload.text ?? '' }]
+          return [
+            ...prev,
+            { id: `a-${Date.now()}`, role: 'assistant', text: parsed.cleanText },
+          ]
         })
       } else if (payload.kind === 'done') {
-        if (payload.text) {
-          setMessages((prev) => {
-            const last = prev[prev.length - 1]
-            if (last && last.role === 'assistant' && !last.text.trim()) {
-              return [...prev.slice(0, -1), { ...last, text: payload.text!.trim() }]
-            }
-            return prev
-          })
-        }
+        const finalRaw =
+          payload.text && payload.text.trim().length > 0
+            ? payload.text
+            : rawBufferRef.current
+        rawBufferRef.current = ''
+        setLiveStatus(null)
+        setLiveTool(null)
         setIsStreaming(false)
+
+        let finalizedMsgId = `a-${Date.now()}`
+        let autoActions: ChatActionRecord[] = []
+        let nextSnapshot: SharedAgyMessage[] = []
+        const nextCid = payload.conversation_id ?? convIdRef.current
+
+        setMessages((prev) => {
+          const last = prev[prev.length - 1]
+          if (last && last.role === 'assistant') {
+            finalizedMsgId = last.id
+          }
+          const parsed = parseHorizonActions(finalRaw, finalizedMsgId)
+          autoActions = parsed.actions.filter((a) => !a.requiresConfirm)
+
+          if (last && last.role === 'assistant') {
+            nextSnapshot = [
+              ...prev.slice(0, -1),
+              {
+                ...last,
+                text: parsed.cleanText || last.text,
+                actions: parsed.actions,
+              },
+            ]
+          } else {
+            nextSnapshot = [
+              ...prev,
+              {
+                id: finalizedMsgId,
+                role: 'assistant',
+                text: parsed.cleanText,
+                actions: parsed.actions,
+              },
+            ]
+          }
+          return nextSnapshot
+        })
+
+        // Persist and execute safe Horizon actions
+        window.setTimeout(() => {
+          persistSharedChat(nextSnapshot, nextCid ?? null, modeRef.current)
+          for (const act of autoActions) {
+            if (executedActionsRef.current.has(act.id)) continue
+            executedActionsRef.current.add(act.id)
+            void executeSingleActionRef.current(finalizedMsgId, act)
+          }
+        }, 0)
+      } else if (payload.kind === 'stopped') {
+        rawBufferRef.current = ''
+        setLiveStatus(null)
+        setLiveTool(null)
+        setIsStreaming(false)
+        setMessages((prev) => {
+          const last = prev[prev.length - 1]
+          const cleaned =
+            last && last.role === 'assistant' && !last.text.trim()
+              ? [...prev.slice(0, -1), { ...last, text: '_Detenido._' }]
+              : prev
+          persistSharedChat(cleaned, payload.conversation_id ?? convIdRef.current, modeRef.current)
+          return cleaned
+        })
       } else if (payload.kind === 'error') {
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: `e-${Date.now()}`,
-            role: 'error',
-            text: payload.error || 'Error al comunicarse con Antigravity',
-          },
-        ])
+        rawBufferRef.current = ''
+        setLiveStatus(null)
+        setLiveTool(null)
         setIsStreaming(false)
+        setMessages((prev) => {
+          const trimmedPrev =
+            prev.length > 0 &&
+            prev[prev.length - 1].role === 'assistant' &&
+            !prev[prev.length - 1].text.trim()
+              ? prev.slice(0, -1)
+              : prev
+          const next: SharedAgyMessage[] = [
+            ...trimmedPrev,
+            {
+              id: `e-${Date.now()}`,
+              role: 'error',
+              text: payload.error || 'Error al comunicarse con Antigravity',
+            },
+          ]
+          persistSharedChat(next, payload.conversation_id ?? convIdRef.current, modeRef.current)
+          return next
+        })
       }
     })
 
     return () => {
       void unlistenPromise.then((unlisten) => unlisten())
     }
-  }, [])
+  }, [persistSharedChat])
 
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight
     }
-  }, [messages, isStreaming])
+  }, [messages, isStreaming, liveStatus])
 
-  const captureScreen = async () => {
-    if (capturing || isStreaming) return
+  const captureForAgy = async (
+    kind: 'screen' | 'window',
+    autoPrompt?: string,
+  ): Promise<ScreenCaptureResult | null> => {
+    if (capturing || isStreaming) return null
     setCapturing(true)
     onCaptureGuard?.(true)
     try {
-      const res = await invoke<ScreenCaptureResult>('capture_screen_for_agy')
+      const cmd = kind === 'window' ? 'capture_window_for_agy' : 'capture_screen_for_agy'
+      const res = await invoke<ScreenCaptureResult>(cmd)
+      if (autoPrompt) {
+        await sendDirectPrompt(autoPrompt, { capture: res })
+        return res
+      }
       setAttachment(res)
+      return res
     } catch (err) {
       setMessages((prev) => [
         ...prev,
-        { id: `e-${Date.now()}`, role: 'error', text: `Error capturando pantalla: ${String(err)}` },
+        { id: `e-${Date.now()}`, role: 'error', text: `Error capturando: ${String(err)}` },
       ])
+      return null
     } finally {
       setCapturing(false)
       window.setTimeout(() => onCaptureGuard?.(false), 260)
     }
   }
 
-  const sendMessage = async () => {
-    const prompt = input.trim()
-    if ((!prompt && !attachment) || isStreaming) return
+  const sendDirectPrompt = async (
+    rawPrompt: string,
+    opts?: { capture?: ScreenCaptureResult | null; forceClipboard?: boolean },
+  ) => {
+    const prompt = rawPrompt.trim()
+    const currentAttachment = opts?.capture !== undefined ? opts.capture : attachment
+    if ((!prompt && !currentAttachment) || isStreaming) return
 
-    const currentAttachment = attachment
+    if (voice.listening) voice.stop()
+    setOptionsOpen(false)
+    rawBufferRef.current = ''
     setInput('')
-    setAttachment(null)
+    if (opts?.capture === undefined) {
+      setAttachment(null)
+    }
+    setLiveTool(null)
+    setLiveStatus('Conectando…')
+    streamStartRef.current = Date.now()
     setIsStreaming(true)
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: `u-${Date.now()}`,
-        role: 'user',
-        text: prompt || '¿Qué ves en mi pantalla?',
-        preview: currentAttachment?.preview,
-      },
-      { id: `a-${Date.now() + 1}`, role: 'assistant', text: '' },
-    ])
+
+    const userMsg: SharedAgyMessage = {
+      id: `u-${Date.now()}`,
+      role: 'user',
+      text: prompt || '¿Qué ves en mi pantalla?',
+      preview: currentAttachment?.preview,
+    }
+    const placeholderMsg: SharedAgyMessage = {
+      id: `a-${Date.now() + 1}`,
+      role: 'assistant',
+      text: '',
+    }
+
+    setMessages((prev) => {
+      const next = [...prev, userMsg, placeholderMsg]
+      persistSharedChat(next, convIdRef.current, modeRef.current)
+      return next
+    })
+
+    const extraLines: string[] = []
+    if (mediaSummary) extraLines.push(`- Música actual: ${mediaSummary}`)
+    if (timerSummary) extraLines.push(`- Temporizador Zenith: ${timerSummary}`)
 
     try {
       await invoke('send_agy_message', {
         prompt,
-        conversationId,
+        conversationId: convIdRef.current,
         model: model.trim() ? model.trim() : null,
+        mode: modeRef.current,
         attachmentPath: currentAttachment?.path ?? null,
+        includeContext,
+        includeClipboard: opts?.forceClipboard ?? includeClipboard,
+        autoApprove,
+        extraContext: extraLines.length > 0 ? extraLines.join('\n') : null,
       })
     } catch (err) {
-      setMessages((prev) => [
-        ...prev.slice(0, -1),
-        { id: `e-${Date.now()}`, role: 'error', text: String(err) },
-      ])
+      setLiveStatus(null)
+      setLiveTool(null)
       setIsStreaming(false)
+      setMessages((prev) => {
+        const next: SharedAgyMessage[] = [
+          ...prev.slice(0, -1),
+          { id: `e-${Date.now()}`, role: 'error', text: String(err) },
+        ]
+        persistSharedChat(next, convIdRef.current, modeRef.current)
+        return next
+      })
     }
+  }
+
+  const stopMessage = async () => {
+    if (!isStreaming) return
+    setLiveStatus('Deteniendo…')
+    await invoke('stop_agy_message').catch(() => {})
   }
 
   const resetChat = () => {
     if (isStreaming) return
+    rawBufferRef.current = ''
+    executedActionsRef.current.clear()
     setMessages([])
     setConversationId(null)
+    convIdRef.current = null
+    setLiveStatus(null)
+    setLiveTool(null)
+    persistSharedChat([], null, modeRef.current)
+    void invoke('reset_agy_worker', {
+      model: model.trim() ? model.trim() : null,
+      mode: modeRef.current,
+      autoApprove,
+    }).catch(() => {})
   }
 
+  const handleQuickChip = (chip: (typeof QUICK_SUGGESTIONS)[number]) => {
+    if (isStreaming || capturing) return
+    if (chip.action === 'capture_window') {
+      void captureForAgy('window', chip.prompt)
+      return
+    }
+    void sendDirectPrompt(chip.prompt, {
+      forceClipboard: chip.includeClipboard ?? includeClipboard,
+    })
+  }
+
+  const handleCopyMessage = (msgId: string, text: string) => {
+    void navigator.clipboard?.writeText(text).then(() => {
+      setCopiedMsgId(msgId)
+      window.setTimeout(() => setCopiedMsgId((curr) => (curr === msgId ? null : curr)), 1500)
+    })
+  }
+
+  const handleRetryMessage = (idx: number) => {
+    if (isStreaming) return
+    for (let i = idx - 1; i >= 0; i--) {
+      if (messages[i]?.role === 'user' && messages[i].text.trim()) {
+        void sendDirectPrompt(messages[i].text)
+        return
+      }
+    }
+  }
+
+  const activeAppName = pcPreview?.active_window?.split(' — ')[0]?.trim() || null
+  const hasActiveContext = includeContext || includeClipboard
+
   return (
-    <div className="flex h-full flex-col gap-2.5">
-      {/* Minimal Header */}
-      <div className="flex items-center justify-between px-1">
-        <div className="flex items-center gap-2">
+    <div className="flex h-full flex-col">
+      {/* Fluent 2 Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] px-1 pb-2">
+        <div className="flex min-w-0 items-center gap-2">
           <span
-            className={`h-2 w-2 rounded-full ${
-              conversationId
-                ? 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-                : 'bg-white/35'
+            className={`h-2 w-2 shrink-0 rounded-full ${
+              isStreaming ? 'animate-pulse bg-amber-400' : ''
             }`}
+            style={
+              !isStreaming
+                ? {
+                    backgroundColor: conversationId
+                      ? 'var(--win-accent-light)'
+                      : 'rgba(255,255,255,0.35)',
+                  }
+                : undefined
+            }
           />
-          <span className="font-display text-xs font-semibold tracking-tight text-white">
+          <span className="font-display text-[13px] font-semibold tracking-tight text-white">
             Antigravity
           </span>
-          <span className="font-mono-chip max-w-[190px] truncate text-[10px] text-white/40">
-            {isStreaming
-              ? 'escribiendo...'
-              : model.trim()
-                ? model.trim()
-                : conversationId
-                  ? 'sesión activa'
-                  : 'local cli'}
-          </span>
+          <button
+            type="button"
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => setMode((m) => (m === 'fast' ? 'deep' : 'fast'))}
+            disabled={isStreaming}
+            title="Cambiar entre modo Rápido y Profundo"
+            style={
+              mode === 'fast'
+                ? {
+                    borderColor: 'rgba(var(--win-accent-light-rgb), 0.3)',
+                    backgroundColor: 'rgba(var(--win-accent-rgb), 0.16)',
+                    color: 'var(--win-accent-light)',
+                  }
+                : undefined
+            }
+            className={`flex h-6 cursor-pointer items-center gap-1 rounded-md border px-2 text-[10.5px] font-medium transition disabled:opacity-45 ${
+              mode === 'fast'
+                ? 'hover:brightness-110'
+                : 'border-white/[0.12] bg-white/[0.07] text-white hover:bg-white/[0.12]'
+            }`}
+          >
+            {mode === 'fast' ? (
+              <>
+                <Zap className="h-3 w-3" />
+                <span>Rápido</span>
+              </>
+            ) : (
+              <>
+                <Brain className="h-3 w-3" />
+                <span>Profundo</span>
+              </>
+            )}
+          </button>
+          {isStreaming && (
+            <span className="font-mono-chip truncate text-[10px] text-[#a1a8b5]">
+              {liveStatus ?? 'Pensando…'}
+            </span>
+          )}
         </div>
 
-        <motion.button
-          whileTap={{ scale: 0.9 }}
-          onClick={resetChat}
-          disabled={isStreaming}
-          className="flex cursor-pointer items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[11px] text-white/65 transition hover:bg-white/12 hover:text-white disabled:opacity-35"
-          title="Nueva conversación"
-        >
-          <RotateCcw className="h-3 w-3" />
-          Nueva
-        </motion.button>
+        <div className="flex shrink-0 items-center gap-1">
+          {messages.length > 0 && (
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.9 }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={resetChat}
+              disabled={isStreaming}
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-[#a1a8b5] transition hover:bg-white/[0.09] hover:text-white disabled:opacity-35"
+              title="Nueva conversación"
+              aria-label="Nueva conversación"
+            >
+              <SquarePen className="h-3.5 w-3.5" />
+            </motion.button>
+          )}
+        </div>
       </div>
 
-      {/* Messages Stage */}
+      {/* Main Stage */}
       <div
         ref={scrollRef}
         onPointerDown={(e) => e.stopPropagation()}
-        className="optical-surface nusa-scroll min-h-0 flex-1 cursor-default space-y-2.5 overflow-y-auto rounded-[20px] p-3.5"
+        className="nusa-scroll min-h-0 flex-1 cursor-default space-y-3 overflow-y-auto px-1 py-2.5"
       >
         {messages.length === 0 ? (
-          <div className="flex h-full flex-col items-center justify-center gap-2.5 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-2xl border border-white/12 bg-white/[0.05]">
-              <Sparkles className="h-5 w-5 text-white/75" />
+          <div className="flex h-full flex-col items-center justify-center gap-3.5 px-3">
+            <div
+              className="relative flex h-10 w-10 items-center justify-center rounded-xl border"
+              style={{
+                borderColor: 'rgba(var(--win-accent-light-rgb), 0.32)',
+                backgroundColor: 'rgba(var(--win-accent-rgb), 0.16)',
+                color: 'var(--win-accent-light)',
+              }}
+            >
+              <Sparkles className="h-4.5 w-4.5" />
             </div>
-            <div>
-              <p className="font-display text-sm font-medium text-white">Antigravity rápido</p>
-              <p className="mt-1 max-w-[270px] text-xs leading-relaxed text-[#A1A6B3]">
-                Escribe cualquier consulta para ejecutarla con tu sesión local de{' '}
-                <span className="kbd-chip">agy</span>.
-              </p>
+
+            <p className="font-display text-[15px] font-semibold tracking-tight text-white">
+              ¿En qué te ayudo?
+            </p>
+
+            <div className="grid w-full max-w-[380px] grid-cols-2 gap-1.5">
+              {QUICK_SUGGESTIONS.map((chip) => {
+                let tooltip = chip.subtitle
+                if (chip.id === 'win' && activeAppName) {
+                  tooltip = `Ventana: ${activeAppName}`
+                } else if (
+                  (chip.id === 'translate' || chip.id === 'summarize') &&
+                  pcPreview &&
+                  pcPreview.clipboard_chars > 0
+                ) {
+                  tooltip = `${pcPreview.clipboard_chars} caracteres en portapapeles`
+                }
+
+                return (
+                  <motion.button
+                    key={chip.id}
+                    type="button"
+                    whileHover={{ scale: 1.015 }}
+                    whileTap={{ scale: 0.97 }}
+                    onClick={() => handleQuickChip(chip)}
+                    title={tooltip}
+                    className="optical-surface flex cursor-pointer items-center gap-2 rounded-lg px-3 py-2 text-left text-[11.5px] font-medium text-white/85 transition hover:border-white/[0.16] hover:bg-white/[0.08] hover:text-white"
+                  >
+                    <span style={{ color: 'var(--win-accent-light)' }}>
+                      <SuggestionIcon kind={chip.iconKey} />
+                    </span>
+                    <span className="truncate">{chip.label}</span>
+                  </motion.button>
+                )
+              })}
             </div>
           </div>
         ) : (
-          messages.map((m) => (
-            <motion.div
-              key={m.id}
-              initial={{ opacity: 0, y: 10, scale: 0.94 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              transition={{ type: 'spring', stiffness: 400, damping: 20 }}
-              className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
-            >
-              <div
-                className={`max-w-[88%] rounded-[16px] px-3.5 py-2.5 text-[12.5px] leading-relaxed select-text ${
-                  m.role === 'user'
-                    ? 'whitespace-pre-wrap border border-white/20 bg-white/[0.14] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
-                    : m.role === 'error'
-                      ? 'whitespace-pre-wrap border border-red-400/25 bg-red-500/12 text-red-200'
-                      : 'border border-white/10 bg-black/30 text-white/90'
-                }`}
-              >
-                {m.role === 'assistant' ? (
-                  m.text ? (
-                    <MarkdownMessage content={m.text} />
-                  ) : isStreaming ? (
-                    <span className="flex items-center gap-1 py-1">
-                      {[0, 1, 2].map((i) => (
-                        <span
-                          key={i}
-                          className="h-1.5 w-1.5 animate-bounce rounded-full bg-white/70"
-                          style={{ animationDelay: `${i * 140}ms` }}
-                        />
-                      ))}
-                    </span>
-                  ) : null
-                ) : (
-                  <div className="space-y-1.5">
+          messages.map((m, idx) => {
+            if (m.role === 'user') {
+              return (
+                <motion.div
+                  key={m.id}
+                  initial={{ opacity: 0, y: 8, scale: 0.96 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 24 }}
+                  className="flex justify-end"
+                >
+                  <div
+                    className="max-w-[82%] space-y-1.5 rounded-xl rounded-br-sm border px-3.5 py-2 text-[12px] leading-relaxed whitespace-pre-wrap text-white select-text"
+                    style={{
+                      backgroundColor: 'rgba(var(--win-accent-rgb), 0.24)',
+                      borderColor: 'rgba(var(--win-accent-light-rgb), 0.28)',
+                    }}
+                  >
                     {m.preview && (
                       <img
                         src={m.preview}
-                        alt="Captura de pantalla"
+                        alt="Captura"
                         className="max-h-24 rounded-lg border border-white/15 object-cover"
                       />
                     )}
                     <div>{m.text}</div>
                   </div>
-                )}
-              </div>
-            </motion.div>
-          ))
+                </motion.div>
+              )
+            }
+
+            if (m.role === 'error') {
+              return (
+                <motion.div
+                  key={m.id}
+                  initial={{ opacity: 0, y: 6 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  className="flex items-start gap-2 rounded-xl border border-red-400/25 bg-red-500/12 px-3 py-2 text-[11.5px] whitespace-pre-wrap text-red-200 select-text"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-red-300" />
+                  <div className="min-w-0 flex-1">{m.text}</div>
+                </motion.div>
+              )
+            }
+
+            const isLastMsg = idx === messages.length - 1
+            const showActivityPill =
+              isStreaming && isLastMsg && (!m.text || Boolean(liveTool))
+
+            return (
+              <motion.div
+                key={m.id}
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ type: 'spring', stiffness: 380, damping: 24 }}
+                className="group flex items-start gap-2.5 py-0.5 select-text"
+              >
+                <div
+                  className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full border"
+                  style={{
+                    borderColor: 'rgba(var(--win-accent-light-rgb), 0.28)',
+                    backgroundColor: 'rgba(var(--win-accent-rgb), 0.14)',
+                    color: 'var(--win-accent-light)',
+                  }}
+                >
+                  <Sparkles
+                    className={`h-3.5 w-3.5 ${isStreaming && isLastMsg ? 'animate-pulse' : ''}`}
+                  />
+                </div>
+
+                <div className="optical-surface min-w-0 flex-1 space-y-1.5 rounded-xl px-3 py-2.5">
+                  {m.text ? <MarkdownMessage content={m.text} /> : null}
+
+                  {showActivityPill && (
+                    <div className="inline-flex items-center gap-2 rounded-lg border border-white/[0.1] bg-white/[0.05] px-2.5 py-1">
+                      <span style={{ color: 'var(--win-accent-light)' }}>
+                        <ToolStatusIcon kind={getToolIconKind(liveTool)} />
+                      </span>
+                      <span className="agy-shimmer-text text-[11px] font-medium">
+                        {liveStatus ?? 'Pensando…'}
+                      </span>
+                      {elapsedSec >= 0.2 && (
+                        <span className="font-mono-chip text-[10px] text-white/40 tabular-nums">
+                          {elapsedSec.toFixed(1)}s
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {m.actions && m.actions.length > 0 && (
+                    <ActionChips
+                      msgId={m.id}
+                      actions={m.actions}
+                      onConfirm={(mid, act) => void executeSingleAction(mid, act)}
+                      onCancel={(mid, aid) => updateActionRecord(mid, aid, { status: 'cancelled' })}
+                    />
+                  )}
+
+                  {!isStreaming &&
+                    !m.text.trim() &&
+                    !(m.actions && m.actions.length > 0) && (
+                      <div className="flex items-center gap-2 text-[11px] text-white/50">
+                        <span>Sin respuesta</span>
+                        <button
+                          type="button"
+                          onClick={() => handleRetryMessage(idx)}
+                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/12 bg-white/[0.06] px-2 py-0.5 text-[10px] font-medium text-white/80 transition hover:bg-white/14 hover:text-white"
+                        >
+                          <RotateCw className="h-2.5 w-2.5" />
+                          Reintentar
+                        </button>
+                      </div>
+                    )}
+
+                  {!isStreaming && m.text.trim() && (
+                    <div className="flex items-center gap-1 pt-0.5 opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyMessage(m.id, m.text)}
+                        title={copiedMsgId === m.id ? 'Copiado' : 'Copiar'}
+                        aria-label="Copiar respuesta"
+                        className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-white/45 transition hover:bg-white/[0.08] hover:text-white/90"
+                      >
+                        {copiedMsgId === m.id ? (
+                          <Check className="h-3 w-3 text-[#34D399]" />
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRetryMessage(idx)}
+                        title="Reintentar"
+                        aria-label="Reintentar respuesta"
+                        className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-white/45 transition hover:bg-white/[0.08] hover:text-white/90"
+                      >
+                        <RotateCw className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </motion.div>
+            )
+          })
         )}
       </div>
 
-      {/* Attached Screen Capture Preview */}
-      {attachment && (
-        <div
-          onPointerDown={(e) => e.stopPropagation()}
-          className="optical-surface flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5"
-        >
-          <div className="flex min-w-0 items-center gap-2">
-            <img
-              src={attachment.preview}
-              alt="Vista previa"
-              className="h-8 w-14 shrink-0 rounded-md border border-white/15 object-cover"
+      {/* Sleek Floating Chat Composer */}
+      <div
+        ref={optionsMenuRef}
+        onPointerDown={(e) => e.stopPropagation()}
+        className="relative mt-2 shrink-0"
+      >
+        <AnimatePresence>
+          {optionsOpen && (
+            <motion.div
+              initial={{ opacity: 0, y: 6, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 4, scale: 0.96 }}
+              transition={{ duration: 0.14 }}
+              className="absolute bottom-full left-0 z-30 mb-2 w-[228px] rounded-2xl border border-white/15 bg-[#12141B]/95 p-1.5 shadow-[0_14px_32px_rgba(0,0,0,0.55)] backdrop-blur-xl"
+            >
+              <button
+                type="button"
+                onClick={() => setIncludeContext((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-white/[0.07]"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Cpu
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      includeContext ? 'text-[color:var(--win-accent-light)]' : 'text-white/45'
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[11.5px] font-medium text-white/90">Contexto del PC</div>
+                    {(activeAppName || pcPreview?.ram_summary) && (
+                      <div className="truncate text-[9.5px] text-white/40">
+                        {activeAppName ?? pcPreview?.ram_summary}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <span
+                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition ${
+                    includeContext
+                      ? 'border-[color:var(--win-accent-light)]/50 bg-[color:var(--win-accent)]/25 text-[color:var(--win-accent-light)]'
+                      : 'border-white/15 bg-white/[0.03] text-transparent'
+                  }`}
+                >
+                  <Check className="h-2.5 w-2.5" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIncludeClipboard((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-white/[0.07]"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Clipboard
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      includeClipboard ? 'text-[color:var(--win-accent-light)]' : 'text-white/45'
+                    }`}
+                  />
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="text-[11.5px] font-medium text-white/90">Portapapeles</span>
+                    {pcPreview && pcPreview.clipboard_chars > 0 && (
+                      <span className="font-mono-chip rounded-md bg-white/[0.08] px-1.5 py-0.5 text-[9px] text-white/55">
+                        {pcPreview.clipboard_chars} chars
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <span
+                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition ${
+                    includeClipboard
+                      ? 'border-[color:var(--win-accent-light)]/50 bg-[color:var(--win-accent)]/25 text-[color:var(--win-accent-light)]'
+                      : 'border-white/15 bg-white/[0.03] text-transparent'
+                  }`}
+                >
+                  <Check className="h-2.5 w-2.5" />
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAutoApprove((v) => !v)}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-white/[0.07]"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <ShieldCheck
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      autoApprove ? 'text-[color:var(--win-accent-light)]' : 'text-white/45'
+                    }`}
+                  />
+                  <span className="text-[11.5px] font-medium text-white/90">Auto-aprobar</span>
+                </div>
+                <span
+                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border transition ${
+                    autoApprove
+                      ? 'border-[color:var(--win-accent-light)]/50 bg-[color:var(--win-accent)]/25 text-[color:var(--win-accent-light)]'
+                      : 'border-white/15 bg-white/[0.03] text-transparent'
+                  }`}
+                >
+                  <Check className="h-2.5 w-2.5" />
+                </span>
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <div className="cursor-default overflow-hidden rounded-xl border border-white/[0.10] bg-white/[0.045] transition focus-within:border-[color:var(--win-accent-light)]/50 focus-within:bg-white/[0.06]">
+          {attachment && (
+            <div className="flex items-center justify-between gap-2 border-b border-white/[0.07] bg-white/[0.03] px-3 py-1.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <img
+                  src={attachment.preview}
+                  alt="Vista previa"
+                  className="h-7 w-12 shrink-0 rounded-md border border-white/15 object-cover"
+                />
+                <div className="min-w-0">
+                  <div className="truncate text-[11px] font-medium text-white/90">
+                    {attachment.window_title
+                      ? `Ventana: ${attachment.window_title}`
+                      : 'Captura de pantalla'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAttachment(null)}
+                className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
+                title="Quitar captura"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          <div className="flex items-end gap-2 px-3.5 pt-2.5 pb-1.5">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  if (!isStreaming) {
+                    void sendDirectPrompt(input)
+                  }
+                }
+              }}
+              placeholder={
+                voice.listening
+                  ? 'Escuchando…'
+                  : attachment
+                    ? 'Pregunta sobre la captura…'
+                    : 'Escribe un mensaje…'
+              }
+              className="nusa-scroll max-h-[84px] min-h-[24px] flex-1 resize-none bg-transparent py-0.5 text-[12.5px] leading-snug text-white placeholder-white/38 focus:outline-none select-text"
             />
-            <div className="min-w-0">
-              <div className="truncate text-[11px] font-medium text-white/90">
-                Captura de pantalla adjunta
+
+            {voice.listening && (
+              <div
+                className="mb-1 flex h-4 items-center gap-[2.5px] px-1"
+                title="Escuchando dictado"
+              >
+                <span className="agy-voice-1 h-3 w-[2px] rounded-full bg-red-400" />
+                <span className="agy-voice-2 h-3.5 w-[2px] rounded-full bg-red-300" />
+                <span className="agy-voice-3 h-3 w-[2px] rounded-full bg-red-400" />
+                <span className="agy-voice-4 h-2.5 w-[2px] rounded-full bg-red-300" />
               </div>
-              <div className="text-[10px] text-white/45">
-                Se enviará junto a tu mensaje
-              </div>
+            )}
+          </div>
+
+          {/* Quiet Icon-Only Bottom Action Bar */}
+          <div className="flex items-center justify-between px-2.5 pt-0.5 pb-2">
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => void captureForAgy('window')}
+                disabled={capturing || isStreaming}
+                title="Capturar ventana activa"
+                aria-label="Capturar ventana activa"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-white/55 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-35"
+              >
+                <AppWindow className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void captureForAgy('screen')}
+                disabled={capturing || isStreaming}
+                title="Capturar pantalla"
+                aria-label="Capturar pantalla"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-white/55 transition hover:bg-white/[0.08] hover:text-white disabled:opacity-35"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOptionsOpen((v) => !v)}
+                title="Opciones de contexto"
+                aria-label="Opciones de contexto"
+                className={`relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition ${
+                  optionsOpen
+                    ? 'bg-white/[0.12] text-white'
+                    : 'text-white/55 hover:bg-white/[0.08] hover:text-white'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                {hasActiveContext && (
+                  <span
+                    className="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: 'var(--win-accent-light)' }}
+                  />
+                )}
+              </button>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              {voice.supported && (
+                <motion.button
+                  whileTap={{ scale: 0.88 }}
+                  type="button"
+                  onClick={voice.toggle}
+                  disabled={isStreaming}
+                  title={voice.listening ? 'Detener dictado' : 'Dictar por voz'}
+                  aria-label={voice.listening ? 'Detener dictado' : 'Dictar por voz'}
+                  className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition ${
+                    voice.listening
+                      ? 'bg-red-500/20 text-red-300'
+                      : 'text-white/55 hover:bg-white/[0.08] hover:text-white'
+                  } disabled:opacity-35`}
+                >
+                  {voice.listening ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                </motion.button>
+              )}
+
+              {isStreaming ? (
+                <motion.button
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.92 }}
+                  type="button"
+                  onClick={() => void stopMessage()}
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full border border-red-400/40 bg-red-500/20 text-red-200 transition hover:bg-red-500/30"
+                  title="Detener"
+                  aria-label="Detener respuesta"
+                >
+                  <Square className="h-3 w-3 fill-current" />
+                </motion.button>
+              ) : (
+                <motion.button
+                  whileHover={{ scale: 1.05 }}
+                  whileTap={{ scale: 0.92 }}
+                  type="button"
+                  onClick={() => void sendDirectPrompt(input)}
+                  disabled={!input.trim() && !attachment}
+                  className="fluent-accent-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg transition disabled:cursor-not-allowed disabled:opacity-30"
+                  title="Enviar (Enter)"
+                  aria-label="Enviar"
+                >
+                  <ArrowUp className="h-3.5 w-3.5 stroke-[2.4]" />
+                </motion.button>
+              )}
             </div>
           </div>
-          <button
-            type="button"
-            onClick={() => setAttachment(null)}
-            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-white/45 transition hover:bg-white/12 hover:text-white"
-            title="Quitar captura"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
         </div>
-      )}
-
-      {/* Command-Palette Style Composer */}
-      <div
-        onPointerDown={(e) => e.stopPropagation()}
-        className="optical-surface flex cursor-default items-center gap-2 rounded-[16px] px-2.5 py-1.5"
-      >
-        <motion.button
-          whileTap={{ scale: 0.88 }}
-          type="button"
-          onClick={() => void captureScreen()}
-          disabled={capturing || isStreaming}
-          className={`flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[10px] border transition ${
-            attachment
-              ? 'border-[#34D399]/40 bg-[#34D399]/15 text-[#34D399]'
-              : 'border-white/10 bg-white/[0.05] text-white/65 hover:bg-white/12 hover:text-white'
-          } disabled:opacity-35`}
-          title="Preguntar sobre mi pantalla"
-          aria-label="Capturar pantalla"
-        >
-          <Monitor className={`h-3.5 w-3.5 ${capturing ? 'animate-pulse' : ''}`} />
-        </motion.button>
-        <textarea
-          rows={1}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault()
-              void sendMessage()
-            }
-          }}
-          placeholder={
-            attachment ? 'Pregunta sobre esta captura...' : 'Pregunta a Antigravity...'
-          }
-          className="nusa-scroll max-h-20 flex-1 resize-none bg-transparent py-1.5 text-xs text-white placeholder-white/40 focus:outline-none select-text"
-        />
-        <motion.button
-          whileHover={{ scale: 1.05 }}
-          whileTap={{ scale: 0.9 }}
-          onClick={() => void sendMessage()}
-          disabled={(!input.trim() && !attachment) || isStreaming}
-          className="flex h-7 cursor-pointer items-center gap-1.5 rounded-[10px] bg-white px-2.5 text-[11px] font-semibold text-[#0B0C10] shadow-[0_2px_10px_rgba(255,255,255,0.2)] transition hover:bg-white/90 disabled:opacity-35"
-          aria-label="Enviar"
-        >
-          <span>Enviar</span>
-          <span className="font-mono-chip text-[10px] opacity-60">↵</span>
-        </motion.button>
       </div>
     </div>
   )

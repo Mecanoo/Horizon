@@ -1,12 +1,21 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { AnimatePresence, LayoutGroup, motion } from 'framer-motion'
+import {
+  AnimatePresence,
+  LayoutGroup,
+  motion,
+  useMotionValue,
+  useSpring,
+  useTransform,
+  useVelocity,
+} from 'framer-motion'
 import {
   AppWindow,
   Battery,
   BatteryCharging,
   FolderOpen,
   LayoutGrid,
+  Moon,
   OctagonX,
   Pin,
   PinOff,
@@ -18,7 +27,7 @@ import {
   VolumeX,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { AudioPanel } from './components/AudioPanel'
 import { LauncherPanel, PhoneLinkCard } from './components/LauncherPanel'
 import { SettingsPanel } from './components/SettingsPanel'
@@ -46,7 +55,7 @@ type HoveredState =
     }
   | {
       kind: 'utility'
-      id: 'launcher' | 'volume' | 'settings'
+      id: 'launcher' | 'volume' | 'dnd' | 'settings'
       label: string
       sublabel?: string
       offsetX: number
@@ -93,18 +102,24 @@ function getPanelMorphSpring(preset: JellyPreset) {
   return { type: 'spring' as const, stiffness: 315, damping: 21, mass: 0.88 }
 }
 
-const HOVER_GLIDE_SPRING = {
-  type: 'spring' as const,
-  stiffness: 460,
-  damping: 33,
-  mass: 0.72,
+function getHoverGlideSpring(preset: JellyPreset) {
+  if (preset === 'suave') {
+    return { type: 'spring' as const, stiffness: 360, damping: 27, mass: 0.82 }
+  }
+  if (preset === 'extremo') {
+    return { type: 'spring' as const, stiffness: 310, damping: 13, mass: 0.88 }
+  }
+  return { type: 'spring' as const, stiffness: 340, damping: 18, mass: 0.84 }
 }
 
-const HOVER_MORPH_SPRING = {
-  type: 'spring' as const,
-  stiffness: 430,
-  damping: 32,
-  mass: 0.76,
+function getHoverMorphSpring(preset: JellyPreset) {
+  if (preset === 'suave') {
+    return { type: 'spring' as const, stiffness: 350, damping: 26, mass: 0.84 }
+  }
+  if (preset === 'extremo') {
+    return { type: 'spring' as const, stiffness: 295, damping: 12.5, mass: 0.9 }
+  }
+  return { type: 'spring' as const, stiffness: 325, damping: 17, mass: 0.86 }
 }
 
 const HALO_SPRING = {
@@ -164,6 +179,12 @@ export function App() {
   })
   const [phoneLink, setPhoneLink] = useState<PhoneLinkState | null>(null)
   const [volToast, setVolToast] = useState<string | null>(null)
+  const [dnd, setDnd] = useState<{ enabled: boolean; horizon: boolean; windows: boolean }>({
+    enabled: false,
+    horizon: false,
+    windows: false,
+  })
+  const [dndToast, setDndToast] = useState<string | null>(null)
   const [dragState, setDragState] = useState<DockDragState | null>(null)
   const [snapResetX, setSnapResetX] = useState(false)
 
@@ -172,8 +193,10 @@ export function App() {
   const dockSizeRef = useRef<{ w: number; h: number }>({ w: 420, h: 66 })
   const hoverTimerRef = useRef<number | null>(null)
   const volToastTimerRef = useRef<number | null>(null)
+  const dndToastTimerRef = useRef<number | null>(null)
   const launchTimersRef = useRef<Map<string, number>>(new Map())
   const panelOpenedAtRef = useRef<number>(0)
+  const captureGuardRef = useRef<boolean>(false)
   const suppressClickUntilRef = useRef<number>(0)
 
   const triggerLaunchPulse = useCallback((entryId: string) => {
@@ -251,9 +274,15 @@ export function App() {
         setHovered(null)
       }
     })
+    const unlistenClearHover = listen('dock-clear-hover', () => {
+      clearHoverTimer()
+      setHovered(null)
+      setHoveredDockId(null)
+    })
     return () => {
       void unlistenVis.then((u) => u())
       void unlistenLauncher.then((u) => u())
+      void unlistenClearHover.then((u) => u())
     }
   }, [])
 
@@ -294,6 +323,44 @@ export function App() {
       clearInterval(id)
     }
   }, [])
+
+  // Sync Horizon + native Windows 11 "No molestar" state with Zenith
+  useEffect(() => {
+    let active = true
+    const syncDnd = async () => {
+      try {
+        const status = await invoke<{ enabled: boolean; horizon: boolean; windows: boolean }>(
+          'get_do_not_disturb',
+        )
+        if (active) setDnd(status)
+      } catch {
+        // Ignore
+      }
+    }
+    void syncDnd()
+    const id = window.setInterval(() => void syncDnd(), 1500)
+    return () => {
+      active = false
+      window.clearInterval(id)
+    }
+  }, [])
+
+  const showDndToastMsg = useCallback((msg: string) => {
+    if (dndToastTimerRef.current) window.clearTimeout(dndToastTimerRef.current)
+    setDndToast(msg)
+    dndToastTimerRef.current = window.setTimeout(() => setDndToast(null), 1500)
+  }, [])
+
+  const toggleDoNotDisturb = useCallback(() => {
+    const next = !dnd.horizon
+    setDnd((prev) => ({ ...prev, enabled: next, horizon: next }))
+    showDndToastMsg(next ? 'No molestar (App)' : 'Notificaciones ON')
+    void invoke<{ enabled: boolean; horizon: boolean; windows: boolean }>('set_do_not_disturb', {
+      enabled: next,
+    })
+      .then((res) => setDnd(res))
+      .catch(() => {})
+  }, [dnd.horizon, showDndToastMsg])
 
   // Refresh Phone Link companion state only on initial load (deferred) & while Launcher is open
   // (avoids reading & transferring base64 wallpaper/frame PNGs during initial dock boot)
@@ -414,6 +481,7 @@ export function App() {
     (focusWin = false) => {
       const { w: dockW, h: dockH } = dockSizeRef.current
       let panelOpen = false
+      let panelIsHover = false
       let panelW = 0
       let panelH = 0
       let panelOffsetX = 0
@@ -421,7 +489,7 @@ export function App() {
       if (activePanel === 'launcher') {
         panelOpen = true
         const hasPhone = settings.showPhoneLink && Boolean(phoneLink?.available)
-        panelW = hasPhone ? 726 : 490
+        panelW = hasPhone ? 760 : 490
         panelH = 394
         panelOffsetX = 0
       } else if (activePanel === 'settings') {
@@ -447,8 +515,9 @@ export function App() {
         settings.showHoverLabels
       ) {
         panelOpen = true
-        panelW = 276
-        panelH = Math.min(270, 56 + hoveredEntry.windows.length * 42)
+        panelIsHover = true
+        panelW = 266
+        panelH = Math.min(250, 44 + hoveredEntry.windows.length * 36)
         panelOffsetX = hovered.offsetX
       }
 
@@ -456,6 +525,7 @@ export function App() {
         dockW,
         dockH,
         panelOpen,
+        panelIsHover,
         panelW,
         panelH,
         panelOffsetX,
@@ -505,6 +575,7 @@ export function App() {
     if (!settings.closeOnOutsideClick) return
 
     const handleBlur = () => {
+      if (captureGuardRef.current) return
       if (Date.now() - panelOpenedAtRef.current < 450) return
       setActivePanel(null)
       setContextMenu(null)
@@ -862,6 +933,9 @@ export function App() {
                           onPinApp={(app: PinnedApp) => pinApp(app)}
                           onUnpinApp={unpinApp}
                           onClose={closeActivePanel}
+                          onCaptureGuard={(c) => {
+                            captureGuardRef.current = c
+                          }}
                         />
                       )}
 
@@ -1034,135 +1108,114 @@ export function App() {
             </div>
           )}
 
-          {/* Hover Tooltip / Window Switcher Popover — single liquid-morphing HUD gliding across every dock section */}
+          {/* Hover Tooltip / Window Switcher Popover — single-block liquid-morphing HUD gliding across dock items */}
           {hoverVisible && hovered && (
-            <motion.div
+            <HoverMorphPopover
               key="hover-popover-glider"
-              initial={{ opacity: 0, y: 10, scale: 0.92, x: hovered.offsetX }}
-              animate={{ opacity: 1, y: 0, scale: 1, x: hovered.offsetX }}
-              exit={{ opacity: 0, y: 8, scale: 0.92 }}
-              transition={{
-                opacity: { duration: 0.13 },
-                x: HOVER_GLIDE_SPRING,
-                y: HOVER_GLIDE_SPRING,
-                scale: HOVER_GLIDE_SPRING,
-              }}
-              style={{ transformOrigin: '0% 100%' }}
-              className="absolute bottom-0 left-1/2 w-0"
+              contentKey={`${hovered.id}-${isHoverWindowCard ? 'card' : 'pill'}`}
+              offsetX={hovered.offsetX}
+              isWindowCard={isHoverWindowCard}
+              jellyPreset={settings.jellyPreset}
+              onMouseEnter={clearHoverTimer}
+              onMouseLeave={scheduleHoverClose}
             >
-              <div className="flex justify-center">
-                <motion.div
-                  layout="size"
-                  transition={{ layout: HOVER_MORPH_SPRING }}
-                  style={{ borderRadius: isHoverWindowCard ? 18 : 12 }}
-                  onMouseEnter={clearHoverTimer}
-                  onMouseLeave={scheduleHoverClose}
-                  className={`optical-glass-island shrink-0 overflow-hidden text-white ${
-                    isHoverWindowCard
-                      ? 'pointer-events-auto w-[264px] p-2'
-                      : 'pointer-events-none whitespace-nowrap px-2.5 py-1'
-                  }`}
-                >
-                  <div className="glass-grain" />
-                  <motion.div
-                    key={hovered.id}
-                    initial={{ opacity: 0, filter: 'blur(3px)' }}
-                    animate={{ opacity: 1, filter: 'blur(0px)' }}
-                    transition={{ duration: 0.12, ease: 'easeOut' }}
-                    className="relative z-10"
-                  >
-                    {hovered.kind === 'utility' ? (
-                      <div className="flex items-center gap-1.5">
-                        <span className="font-display text-[11px] font-medium text-white/92">
-                          {hovered.label}
-                        </span>
-                        {(hovered.id === 'volume'
-                          ? audio.muted
-                            ? 'Mute'
-                            : `${audio.volume}%`
-                          : hovered.sublabel) && (
-                          <span className="font-mono-chip rounded-md bg-white/[0.08] px-1.5 py-[1px] text-[9.5px] tabular-nums text-white/60">
-                            {hovered.id === 'volume'
-                              ? audio.muted
-                                ? 'Mute'
-                                : `${audio.volume}%`
-                              : hovered.sublabel}
-                          </span>
-                        )}
-                      </div>
-                    ) : hoveredEntry && hoveredEntry.windows.length === 0 ? (
-                      <span className="font-display text-[11px] font-medium text-white/90">
-                        {hoveredEntry.name}
-                      </span>
-                    ) : hoveredEntry ? (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between px-1.5 pb-0.5">
-                          <span className="font-display truncate text-[11px] font-semibold text-white/80">
-                            {hoveredEntry.name}
-                          </span>
-                          {hoveredEntry.launchPath && (
-                            <button
-                              type="button"
-                              title="Abrir nueva ventana"
-                              onClick={() => {
-                                void invoke('launch_app', {
-                                  path: hoveredEntry.launchPath,
-                                }).catch(() => {})
-                                setHovered(null)
-                              }}
-                              className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-white/45 transition hover:bg-white/12 hover:text-white"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          )}
-                        </div>
+              {hovered.kind === 'utility' ? (
+                <div className="flex items-center gap-1.5">
+                  <span className="font-display text-[11px] font-medium text-white/92">
+                    {hovered.label}
+                  </span>
+                  {(hovered.id === 'volume'
+                    ? audio.muted
+                      ? 'Mute'
+                      : `${audio.volume}%`
+                    : hovered.id === 'dnd'
+                      ? dnd.enabled
+                        ? 'Activo'
+                        : 'Off'
+                      : hovered.sublabel) && (
+                    <span className="font-mono-chip rounded-md bg-white/[0.08] px-1.5 py-[1px] text-[9.5px] tabular-nums text-white/60">
+                      {hovered.id === 'volume'
+                        ? audio.muted
+                          ? 'Mute'
+                          : `${audio.volume}%`
+                        : hovered.id === 'dnd'
+                          ? dnd.enabled
+                            ? 'Activo'
+                            : 'Off'
+                          : hovered.sublabel}
+                    </span>
+                  )}
+                </div>
+              ) : hoveredEntry && hoveredEntry.windows.length === 0 ? (
+                <span className="font-display text-[11px] font-medium text-white/90">
+                  {hoveredEntry.name}
+                </span>
+              ) : hoveredEntry ? (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between px-1.5 pb-0.5">
+                    <span className="font-display truncate text-[11px] font-semibold text-white/80">
+                      {hoveredEntry.name}
+                    </span>
+                    {hoveredEntry.launchPath && (
+                      <button
+                        type="button"
+                        title="Abrir nueva ventana"
+                        onClick={() => {
+                          void invoke('launch_app', {
+                            path: hoveredEntry.launchPath,
+                          }).catch(() => {})
+                          setHovered(null)
+                        }}
+                        className="flex h-5 w-5 cursor-pointer items-center justify-center rounded-md text-white/45 transition hover:bg-white/12 hover:text-white"
+                      >
+                        <Plus className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
 
-                        <div className="nusa-scroll max-h-[192px] space-y-0.5 overflow-y-auto">
-                          {hoveredEntry.windows.map((w) => (
-                            <div
-                              key={w.hwnd}
-                              onClick={() => {
-                                void invoke('focus_window', { hwnd: w.hwnd }).catch(() => {})
-                                setHovered(null)
-                              }}
-                              className={`group flex cursor-pointer items-center gap-2 rounded-xl px-2 py-1.5 transition ${
-                                w.is_focused
-                                  ? 'bg-white/14 text-white'
-                                  : 'text-white/80 hover:bg-white/[0.08] hover:text-white'
-                              }`}
-                            >
-                              <span
-                                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                                  w.is_focused
-                                    ? 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.85)]'
-                                    : w.is_minimized
-                                      ? 'bg-white/20'
-                                      : 'bg-white/55'
-                                }`}
-                              />
-                              <span className="min-w-0 flex-1 truncate text-[11px] font-medium">
-                                {w.title}
-                              </span>
-                              <button
-                                type="button"
-                                title="Cerrar ventana"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  void invoke('close_window', { hwnd: w.hwnd }).catch(() => {})
-                                }}
-                                className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/35 opacity-0 transition hover:bg-red-500/25 hover:text-red-200 group-hover:opacity-100"
-                              >
-                                <X className="h-3 w-3" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
+                  <div className="nusa-scroll max-h-[192px] space-y-0.5 overflow-y-auto">
+                    {hoveredEntry.windows.map((w) => (
+                      <div
+                        key={w.hwnd}
+                        onClick={() => {
+                          void invoke('focus_window', { hwnd: w.hwnd }).catch(() => {})
+                          setHovered(null)
+                        }}
+                        className={`group flex cursor-pointer items-center gap-2 rounded-xl px-2 py-1.5 transition ${
+                          w.is_focused
+                            ? 'bg-white/14 text-white'
+                            : 'text-white/80 hover:bg-white/[0.08] hover:text-white'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                            w.is_focused
+                              ? 'bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.85)]'
+                              : w.is_minimized
+                                ? 'bg-white/20'
+                                : 'bg-white/55'
+                          }`}
+                        />
+                        <span className="min-w-0 flex-1 truncate text-[11px] font-medium">
+                          {w.title}
+                        </span>
+                        <button
+                          type="button"
+                          title="Cerrar ventana"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void invoke('close_window', { hwnd: w.hwnd }).catch(() => {})
+                          }}
+                          className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-md text-white/35 opacity-0 transition hover:bg-red-500/25 hover:text-red-200 group-hover:opacity-100"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
                       </div>
-                    ) : null}
-                  </motion.div>
-                </motion.div>
-              </div>
-            </motion.div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </HoverMorphPopover>
           )}
         </AnimatePresence>
       </div>
@@ -1412,6 +1465,61 @@ export function App() {
               </div>
             )}
 
+            {settings.showDndControl && (
+              <div className="relative">
+                <AnimatePresence>
+                  {dndToast && (!hoverVisible || hovered?.id !== 'dnd') && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 4, scale: 0.9 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 2 }}
+                      className="pointer-events-none absolute -top-9 left-1/2 -translate-x-1/2 whitespace-nowrap rounded-lg border border-white/15 bg-[#0B0C10]/90 px-2 py-0.5 font-mono-chip text-[10.5px] text-white shadow-lg backdrop-blur-md"
+                    >
+                      {dndToast}
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+                <motion.button
+                  type="button"
+                  whileHover={{ y: -2, scale: 1.08 }}
+                  whileTap={{ scale: 0.9 }}
+                  transition={jellySpring}
+                  onClick={toggleDoNotDisturb}
+                  onMouseEnter={(e) => {
+                    clearHoverTimer()
+                    setHoveredDockId('__dnd__')
+                    if (!activePanel && !contextMenu) {
+                      setHovered({
+                        kind: 'utility',
+                        id: 'dnd',
+                        label: 'No molestar',
+                        sublabel: dnd.enabled ? 'Activo' : 'Off',
+                        offsetX: computeOffsetFromCenter(e.currentTarget),
+                      })
+                    }
+                  }}
+                  onMouseLeave={scheduleHoverClose}
+                  aria-label={dnd.enabled ? 'Desactivar No molestar' : 'Activar No molestar'}
+                  aria-pressed={dnd.enabled}
+                  className={`relative flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl transition-colors ${
+                    dnd.enabled
+                      ? 'border border-violet-400/35 bg-violet-500/22 text-violet-200 shadow-[0_0_16px_rgba(139,92,246,0.28)] hover:bg-violet-500/30'
+                      : 'text-white/65 hover:text-white'
+                  }`}
+                >
+                  {hoveredDockId === '__dnd__' && !dnd.enabled && (
+                    <motion.span
+                      layoutId="dock-hover-halo"
+                      transition={HALO_SPRING}
+                      style={{ borderRadius: 12 }}
+                      className="pointer-events-none absolute inset-0 border border-white/16 bg-white/[0.11] shadow-[inset_0_1px_0_rgba(255,255,255,0.22)]"
+                    />
+                  )}
+                  <Moon className={`relative z-10 h-4 w-4 ${dnd.enabled ? 'fill-current' : ''}`} />
+                </motion.button>
+              </div>
+            )}
+
             {power.has_battery && (
               <div
                 title={`Batería ${power.percent}%${power.charging ? ' (cargando)' : ''}`}
@@ -1609,6 +1717,151 @@ function DockIconButton({
         <span className="pointer-events-none absolute -bottom-[3px] h-[3px] w-2.5 animate-pulse rounded-full bg-[#34D399] shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
       ) : null}
     </motion.button>
+  )
+}
+
+function HoverMorphPopover({
+  contentKey,
+  offsetX,
+  isWindowCard,
+  jellyPreset,
+  onMouseEnter,
+  onMouseLeave,
+  children,
+}: {
+  contentKey: string
+  offsetX: number
+  isWindowCard: boolean
+  jellyPreset: JellyPreset
+  onMouseEnter: () => void
+  onMouseLeave: () => void
+  children: React.ReactNode
+}) {
+  const activeContentRef = useRef<HTMLDivElement | null>(null)
+  const [size, setSize] = useState<{ w: number; h: number } | null>(null)
+
+  const glideSpring = useMemo(() => getHoverGlideSpring(jellyPreset), [jellyPreset])
+  const morphSpring = useMemo(() => getHoverMorphSpring(jellyPreset), [jellyPreset])
+
+  const rawX = useMotionValue(offsetX)
+  const smoothX = useSpring(rawX, glideSpring)
+  useEffect(() => {
+    rawX.set(offsetX)
+  }, [offsetX, rawX])
+
+  const xVel = useVelocity(smoothX)
+  const jellyStrength =
+    jellyPreset === 'extremo' ? 1.35 : jellyPreset === 'suave' ? 0.55 : 1.0
+
+  const rawScaleX = useTransform(
+    xVel,
+    [-1600, 0, 1600],
+    [1 + 0.12 * jellyStrength, 1, 1 + 0.12 * jellyStrength],
+  )
+  const rawScaleY = useTransform(
+    xVel,
+    [-1600, 0, 1600],
+    [1 - 0.09 * jellyStrength, 1, 1 - 0.09 * jellyStrength],
+  )
+  const rawSkewX = useTransform(
+    xVel,
+    [-1600, 0, 1600],
+    [4 * jellyStrength, 0, -4 * jellyStrength],
+  )
+
+  const jellyScaleX = useSpring(rawScaleX, { stiffness: 320, damping: 16, mass: 0.65 })
+  const jellyScaleY = useSpring(rawScaleY, { stiffness: 320, damping: 16, mass: 0.65 })
+  const jellySkewX = useSpring(rawSkewX, { stiffness: 300, damping: 18, mass: 0.65 })
+
+  useLayoutEffect(() => {
+    const el = activeContentRef.current
+    if (!el) return
+
+    const updateSize = () => {
+      const w = Math.ceil(el.offsetWidth)
+      const h = Math.ceil(el.offsetHeight)
+      if (w > 0 && h > 0) {
+        setSize((prev) => (prev && prev.w === w && prev.h === h ? prev : { w, h }))
+      }
+    }
+
+    updateSize()
+
+    const ro = new ResizeObserver(updateSize)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [contentKey])
+
+  const targetBorderRadius = isWindowCard ? 18 : 12
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 12, scale: 0.88 }}
+      animate={{ opacity: 1, y: 0, scale: 1 }}
+      exit={{ opacity: 0, y: 8, scale: 0.9 }}
+      transition={{
+        opacity: { duration: 0.14, ease: 'easeOut' },
+        y: glideSpring,
+        scale: glideSpring,
+      }}
+      style={{ x: smoothX, transformOrigin: '0% 100%' }}
+      className="absolute bottom-0 left-1/2 w-0"
+    >
+      <div className="flex items-end justify-center">
+        <motion.div
+          initial={false}
+          animate={
+            size
+              ? { width: size.w, height: size.h, borderRadius: targetBorderRadius }
+              : { borderRadius: targetBorderRadius }
+          }
+          transition={morphSpring}
+          style={{
+            scaleX: jellyScaleX,
+            scaleY: jellyScaleY,
+            skewX: jellySkewX,
+            transformOrigin: '50% 100%',
+          }}
+          onMouseEnter={onMouseEnter}
+          onMouseLeave={onMouseLeave}
+          className={`optical-glass-island relative shrink-0 overflow-hidden text-white ${
+            isWindowCard ? 'pointer-events-auto' : 'pointer-events-none'
+          }`}
+        >
+          <div className="glass-grain" />
+          <div className="relative z-10 flex h-full w-full items-end justify-center">
+            <AnimatePresence mode="popLayout" initial={false}>
+              <motion.div
+                key={contentKey}
+                ref={(node) => {
+                  if (node) activeContentRef.current = node
+                }}
+                initial={{ opacity: 0, scale: 0.96, filter: 'blur(4px)' }}
+                animate={{
+                  opacity: 1,
+                  scale: 1,
+                  filter: 'blur(0px)',
+                  transition: { duration: 0.16, ease: [0.22, 1, 0.36, 1] },
+                }}
+                exit={{
+                  opacity: 0,
+                  scale: 0.96,
+                  filter: 'blur(3px)',
+                  transition: { duration: 0.1, ease: 'easeOut' },
+                }}
+                className={
+                  isWindowCard
+                    ? 'w-[264px] shrink-0 p-2'
+                    : 'w-max shrink-0 whitespace-nowrap px-2.5 py-1'
+                }
+              >
+                {children}
+              </motion.div>
+            </AnimatePresence>
+          </div>
+        </motion.div>
+      </div>
+    </motion.div>
   )
 }
 

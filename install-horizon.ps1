@@ -156,9 +156,16 @@ if ($InstallOnly) {
         Get-CimInstance Win32_Process -Filter "Name='harbor.exe'" -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -like '*--watchdog*' } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 150
+        # Cierre ordenado primero para que WebView2 guarde su estado antes de forzar el cierre
+        Get-Process -Name zenith, harbor, freeNusa, freeDock -ErrorAction SilentlyContinue | ForEach-Object {
+            if ($_.MainWindowHandle -ne 0) {
+                $null = $_.CloseMainWindow()
+            }
+        }
+        Start-Sleep -Milliseconds 650
         Get-Process -Name zenith, harbor, freeNusa, freeDock -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 600
+        Start-Sleep -Milliseconds 400
 
         Install-HorizonMsi -AppName 'Zenith' -MsiFile $zenithMsi
         Install-HorizonMsi -AppName 'Harbor' -MsiFile $harborMsi
@@ -253,6 +260,7 @@ if ($harborExe) { Start-Process $harborExe }
 
 Start-Sleep -Seconds 2
 Write-Host "`nListo! Horizon instalado y configurado con arranque inmediato de alta prioridad." -ForegroundColor Green
+Write-Host "Configuraciones guardadas en: $(Join-Path $env:APPDATA 'Horizon')" -ForegroundColor DarkGray
 Get-Process -Name zenith, harbor -ErrorAction SilentlyContinue |
     Select-Object Name, Id, @{N='RAM_MB';E={[math]::Round($_.WorkingSet64/1MB,1)}}, Path |
     Format-Table -AutoSize

@@ -13,14 +13,19 @@ pub struct CallState {
 #[cfg(windows)]
 mod win_impl {
     use super::CallState;
-    use std::sync::Mutex;
-    use windows::core::{Interface, PCWSTR, PWSTR};
+    use std::sync::{Mutex, Once};
+    use windows::core::{implement, Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM};
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
         eCapture, eCommunications, eConsole, eRender, AudioSessionStateActive, EDataFlow,
         IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
         DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::Media::MediaFoundation::{
+        IMFSensorActivitiesReport, IMFSensorActivitiesReportCallback,
+        IMFSensorActivitiesReportCallback_Impl, MFCreateSensorActivityMonitor, MFStartup,
+        MFSTARTUP_FULL, MF_VERSION,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
@@ -40,6 +45,97 @@ mod win_impl {
 
     const FILETIME_UNIX_EPOCH_DIFF: i64 = 116_444_736_000_000_000;
     static ACTIVE_SESSION: Mutex<Option<(String, i64)>> = Mutex::new(None);
+    static CAMERA_STREAMING_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static CAMERA_MONITOR_STARTED: Once = Once::new();
+
+    #[implement(IMFSensorActivitiesReportCallback)]
+    struct SensorActivityCallback;
+
+    impl IMFSensorActivitiesReportCallback_Impl for SensorActivityCallback_Impl {
+        #[allow(non_snake_case)]
+        fn OnActivitiesReport(
+            &self,
+            sensoractivitiesreport: Option<&IMFSensorActivitiesReport>,
+        ) -> windows::core::Result<()> {
+            let mut active_pids = Vec::new();
+            if let Some(report) = sensoractivitiesreport {
+                unsafe {
+                    if let Ok(sensor_count) = report.GetCount() {
+                        for i in 0..sensor_count {
+                            let Ok(activity) = report.GetActivityReport(i) else {
+                                continue;
+                            };
+                            let Ok(proc_count) = activity.GetProcessCount() else {
+                                continue;
+                            };
+                            for j in 0..proc_count {
+                                let Ok(pa) = activity.GetProcessActivity(j) else {
+                                    continue;
+                                };
+                                let streaming =
+                                    pa.GetStreamingState().map(|b| b.as_bool()).unwrap_or(false);
+                                if streaming {
+                                    if let Ok(pid) = pa.GetProcessId() {
+                                        if pid != 0 && !active_pids.contains(&pid) {
+                                            active_pids.push(pid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = CAMERA_STREAMING_PIDS.lock() {
+                *guard = active_pids;
+            }
+            Ok(())
+        }
+    }
+
+    /// Starts a zero-overhead Media Foundation sensor activity monitor that pushes live
+    /// camera streaming updates (including Windows Virtual Camera / Phone Link & webcams).
+    pub fn ensure_camera_monitor_started() {
+        CAMERA_MONITOR_STARTED.call_once(|| {
+            std::thread::spawn(|| unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
+                    return;
+                }
+                let cb: IMFSensorActivitiesReportCallback = SensorActivityCallback.into();
+                let Ok(monitor) = MFCreateSensorActivityMonitor(&cb) else {
+                    return;
+                };
+                if monitor.Start().is_err() {
+                    return;
+                }
+                let _keep_alive = monitor;
+                loop {
+                    std::thread::park();
+                }
+            });
+        });
+    }
+
+    fn read_mf_camera_state(include_general: bool, include_discord: bool) -> (bool, Option<String>) {
+        ensure_camera_monitor_started();
+        let pids = CAMERA_STREAMING_PIDS
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        if pids.is_empty() {
+            return (false, None);
+        }
+        let matching_app = pids.iter().find_map(|&pid| {
+            let name = process_name_from_pid(pid)?;
+            if is_call_app(&name, include_general, include_discord) {
+                Some(name)
+            } else {
+                None
+            }
+        });
+        (true, matching_app)
+    }
 
     fn now_unix_ms() -> i64 {
         std::time::SystemTime::now()
@@ -74,11 +170,20 @@ mod win_impl {
         }
     }
 
-    fn is_call_app(raw: &str) -> bool {
+    fn is_discord_app(raw: &str) -> bool {
         let lower = raw.to_ascii_lowercase();
-        const ALLOWED: &[&str] = &[
-            "discord",
-            "vesktop",
+        lower.contains("discord") || lower.contains("vesktop")
+    }
+
+    fn is_call_app(raw: &str, include_general: bool, include_discord: bool) -> bool {
+        if is_discord_app(raw) {
+            return include_discord;
+        }
+        if !include_general {
+            return false;
+        }
+        let lower = raw.to_ascii_lowercase();
+        const ALLOWED_GENERAL: &[&str] = &[
             "whatsapp",
             "telegram",
             "teams",
@@ -98,7 +203,7 @@ mod win_impl {
             "opera",
             "arc",
         ];
-        ALLOWED.iter().any(|k| lower.contains(k))
+        ALLOWED_GENERAL.iter().any(|k| lower.contains(k))
     }
 
     fn format_app_name(raw_key: &str) -> String {
@@ -183,7 +288,7 @@ mod win_impl {
 
     /// Scans all active Windows WASAPI capture devices for an active audio capture session
     /// (works reliably for Electron/Chromium apps like Vesktop, Discord, Chrome, Teams, etc.).
-    fn find_active_wasapi_capture_app() -> Option<String> {
+    fn find_active_wasapi_capture_app(include_general: bool, include_discord: bool) -> Option<String> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let enumerator: IMMDeviceEnumerator =
@@ -219,7 +324,7 @@ mod win_impl {
                     };
                     let pid = ctrl2.GetProcessId().unwrap_or(0);
                     if let Some(app_name) = process_name_from_pid(pid) {
-                        if !is_call_app(&app_name) {
+                        if !is_call_app(&app_name, include_general, include_discord) {
                             continue;
                         }
                         return Some(app_name);
@@ -230,7 +335,11 @@ mod win_impl {
         None
     }
 
-    fn scan_consent_subkeys(base_path: &str) -> Option<(String, i64)> {
+    fn scan_consent_subkeys(
+        base_path: &str,
+        include_general: bool,
+        include_discord: bool,
+    ) -> Option<(String, i64)> {
         let wbase = to_wide(base_path);
         let mut hkey = HKEY::default();
         unsafe {
@@ -293,7 +402,7 @@ mod win_impl {
 
                     if stop == 0 && start > FILETIME_UNIX_EPOCH_DIFF {
                         let app_name = format_app_name(&sub_name);
-                        if !is_call_app(&app_name) {
+                        if !is_call_app(&app_name, include_general, include_discord) {
                             continue;
                         }
                         let started_ms = (start - FILETIME_UNIX_EPOCH_DIFF) / 10_000;
@@ -311,15 +420,19 @@ mod win_impl {
         best
     }
 
-    fn find_active_device_user(capability: &str) -> Option<(String, i64)> {
+    fn find_active_device_user(
+        capability: &str,
+        include_general: bool,
+        include_discord: bool,
+    ) -> Option<(String, i64)> {
         let base = format!(
             "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\{}",
             capability
         );
         let non_packaged = format!("{}\\NonPackaged", base);
 
-        let a = scan_consent_subkeys(&base);
-        let b = scan_consent_subkeys(&non_packaged);
+        let a = scan_consent_subkeys(&base, include_general, include_discord);
+        let b = scan_consent_subkeys(&non_packaged, include_general, include_discord);
 
         match (a, b) {
             (Some(x), Some(y)) => {
@@ -376,15 +489,30 @@ mod win_impl {
         }
     }
 
-    pub fn read_call_state() -> CallState {
-        let consent_mic = find_active_device_user("microphone");
-        let wasapi_mic = find_active_wasapi_capture_app();
-        let cam_active = find_active_device_user("webcam");
+    pub fn read_call_state(include_general: bool, include_discord: bool) -> CallState {
+        if !include_general && !include_discord {
+            if let Ok(mut guard) = ACTIVE_SESSION.lock() {
+                *guard = None;
+            }
+            return CallState::default();
+        }
+        let consent_mic = find_active_device_user("microphone", include_general, include_discord);
+        let wasapi_mic = find_active_wasapi_capture_app(include_general, include_discord);
+        let cam_active = find_active_device_user("webcam", include_general, include_discord);
+        let (mf_cam_streaming, mf_cam_app) = read_mf_camera_state(include_general, include_discord);
 
         let detected = match (consent_mic, wasapi_mic) {
             (Some((app, started_ms)), _) => Some((app, Some(started_ms))),
             (None, Some(app)) => Some((app, None)),
-            (None, None) => None,
+            (None, None) => {
+                if let Some(app) = mf_cam_app {
+                    Some((app, None))
+                } else {
+                    cam_active
+                        .as_ref()
+                        .map(|(app, started_ms)| (app.clone(), Some(*started_ms)))
+                }
+            }
         };
 
         let Some((app, consent_started)) = detected else {
@@ -416,7 +544,7 @@ mod win_impl {
             active: true,
             app,
             started_at_ms,
-            camera_active: cam_active.is_some(),
+            camera_active: mf_cam_streaming || cam_active.is_some(),
             mic_muted: get_mute(eCapture),
             speaker_muted: get_mute(eRender),
         }
@@ -487,16 +615,27 @@ mod win_impl {
     }
 }
 
+pub fn start_camera_monitor() {
+    #[cfg(windows)]
+    win_impl::ensure_camera_monitor_started();
+}
+
 #[tauri::command]
-pub async fn get_call_state() -> CallState {
+pub async fn get_call_state(
+    include_general: Option<bool>,
+    include_discord: Option<bool>,
+) -> CallState {
+    let allow_general = include_general.unwrap_or(true);
+    let allow_discord = include_discord.unwrap_or(true);
     #[cfg(windows)]
     {
-        tokio::task::spawn_blocking(win_impl::read_call_state)
+        tokio::task::spawn_blocking(move || win_impl::read_call_state(allow_general, allow_discord))
             .await
             .unwrap_or_default()
     }
     #[cfg(not(windows))]
     {
+        let _ = (allow_general, allow_discord);
         CallState::default()
     }
 }

@@ -1,20 +1,26 @@
 @import "tailwindcss";
 
 :root {
-  --glass-bg: rgba(11, 12, 16, 0.78);
-  --glass-bg-deep: rgba(8, 9, 13, 0.88);
-  --glass-surface: rgba(255, 255, 255, 0.055);
-  --glass-surface-hover: rgba(255, 255, 255, 0.11);
-  --glass-hairline: rgba(255, 255, 255, 0.11);
-  --glass-specular: rgba(255, 255, 255, 0.28);
-  --ink-primary: #ffffff;
-  --ink-secondary: #a1a6b3;
-  --ink-tertiary: #666b78;
-  --accent-live: #34d399;
+  --win-accent: #0078d4;
+  --win-accent-light: #4cc2ff;
+  --win-accent-dark: #0067c0;
+  --win-accent-rgb: 0, 120, 212;
+  --win-accent-light-rgb: 76, 194, 255;
 
-  --font-display: "Space Grotesk", "Segoe UI Variable Display", -apple-system, sans-serif;
-  --font-body: "Plus Jakarta Sans", "Segoe UI Variable Text", -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, monospace;
+  --glass-bg: rgba(26, 29, 36, 0.90);
+  --glass-bg-deep: rgba(22, 25, 31, 0.94);
+  --glass-surface: rgba(255, 255, 255, 0.048);
+  --glass-surface-hover: rgba(255, 255, 255, 0.085);
+  --glass-hairline: rgba(255, 255, 255, 0.09);
+  --glass-specular: rgba(255, 255, 255, 0.14);
+  --ink-primary: #f3f5f8;
+  --ink-secondary: #a1a8b5;
+  --ink-tertiary: #6d7482;
+  --accent-live: #6ccb5f;
+
+  --font-display: "Segoe UI Variable Display", "Segoe UI", -apple-system, sans-serif;
+  --font-body: "Segoe UI Variable Text", "Segoe UI", -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", ui-monospace, monospace;
 }
 
 html,
@@ -56,27 +62,24 @@ body,
   background: rgba(255, 255, 255, 0.34);
 }
 
-/* Achromatic Optical Liquid Glass — Floating Island variant */
+/* Windows 11 Fluent 2 Mica / Acrylic Floating Shell */
 .optical-glass-island {
   position: relative;
   background: linear-gradient(
     180deg,
-    rgba(22, 24, 32, 0.82) 0%,
-    var(--glass-bg) 42%,
+    var(--glass-bg) 0%,
     var(--glass-bg-deep) 100%
   );
-  backdrop-filter: blur(24px) saturate(180%) brightness(1.06);
-  -webkit-backdrop-filter: blur(24px) saturate(180%) brightness(1.06);
   box-shadow:
-    0 20px 52px rgba(0, 0, 0, 0.65),
-    0 4px 16px rgba(0, 0, 0, 0.42),
-    inset 0 1px 0 var(--glass-specular),
-    inset 0 -1px 0 rgba(255, 255, 255, 0.08),
-    inset 1px 0 0 rgba(255, 255, 255, 0.12),
-    inset -1px 0 0 rgba(255, 255, 255, 0.1);
+    0 20px 44px -8px rgba(0, 0, 0, 0.56),
+    0 6px 16px -4px rgba(0, 0, 0, 0.32),
+    inset 0 1px 0 rgba(255, 255, 255, 0.10),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.05),
+    inset 1px 0 0 rgba(255, 255, 255, 0.07),
+    inset -1px 0 0 rgba(255, 255, 255, 0.07);
 }
 
-/* Refractive hairline perimeter mask (pure specular white/silver, no neon) */
+/* Crisp Fluent 2 hairline perimeter */
 .optical-glass-island::before {
   content: "";
   position: absolute;
@@ -85,9 +88,8 @@ body,
   padding: 1px;
   background: linear-gradient(
     180deg,
-    rgba(255, 255, 255, 0.42) 0%,
-    rgba(255, 255, 255, 0.16) 48%,
-    rgba(255, 255, 255, 0.09) 100%
+    rgba(255, 255, 255, 0.15) 0%,
+    rgba(255, 255, 255, 0.08) 100%
   );
   -webkit-mask:
     linear-gradient(#fff 0 0) content-box,
@@ -98,17 +100,25 @@ body,
   z-index: 30;
 }
 
-/* Inner frosted optical surface */
+/* Fluent 2 Elevated Card Surface */
 .optical-surface {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.07) 0%,
-    rgba(255, 255, 255, 0.032) 100%
-  );
+  background: var(--glass-surface);
   border: 1px solid var(--glass-hairline);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
-    0 8px 24px rgba(0, 0, 0, 0.22);
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 2px 8px rgba(0, 0, 0, 0.16);
+}
+
+.fluent-accent-btn {
+  background: linear-gradient(180deg, var(--win-accent-light) 0%, var(--win-accent) 100%);
+  color: #06131f;
+  font-weight: 600;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 4px 14px rgba(var(--win-accent-rgb), 0.28);
+}
+
+.fluent-accent-btn:hover {
+  filter: brightness(1.06);
 }
 
 /* Raycast-style keyboard shortcut chip */
@@ -147,4 +157,66 @@ body,
   pointer-events: none;
   opacity: 0.03;
   background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 128 128' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='1' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+}
+
+@keyframes agy-shimmer {
+  0% {
+    background-position: 200% 50%;
+  }
+  100% {
+    background-position: -20% 50%;
+  }
+}
+
+.agy-shimmer-text {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.48) 0%,
+    rgba(255, 255, 255, 0.96) 42%,
+    rgba(52, 211, 153, 0.92) 55%,
+    rgba(255, 255, 255, 0.48) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: agy-shimmer 1.6s linear infinite;
+}
+
+@keyframes agy-voice-wave {
+  0%, 100% {
+    transform: scaleY(0.32);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.agy-voice-1 {
+  animation: agy-voice-wave 0.72s ease-in-out infinite;
+}
+.agy-voice-2 {
+  animation: agy-voice-wave 0.56s ease-in-out 0.14s infinite;
+}
+.agy-voice-3 {
+  animation: agy-voice-wave 0.68s ease-in-out 0.28s infinite;
+}
+.agy-voice-4 {
+  animation: agy-voice-wave 0.58s ease-in-out 0.42s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .agy-shimmer-text,
+  .agy-voice-1,
+  .agy-voice-2,
+  .agy-voice-3,
+  .agy-voice-4 {
+    animation: none;
+  }
+  .agy-shimmer-text {
+    color: rgba(255, 255, 255, 0.8);
+    background: none;
+  }
 }

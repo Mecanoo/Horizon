@@ -6,30 +6,20 @@ import {
   type DockSettings,
   type PinnedApp,
 } from '../types'
+import { readPersistentItem, writePersistentItem } from '../utils/persistentStore'
 
 const SETTINGS_KEY = 'freedock.settings.v1'
 const PINNED_KEY = 'freedock.pinned.v1'
 
 function loadSettings(): DockSettings {
-  try {
-    const raw = localStorage.getItem(SETTINGS_KEY)
-    if (!raw) return DEFAULT_DOCK_SETTINGS
-    const parsed = JSON.parse(raw) as Partial<DockSettings>
-    return { ...DEFAULT_DOCK_SETTINGS, ...parsed }
-  } catch {
-    return DEFAULT_DOCK_SETTINGS
-  }
+  const parsed = readPersistentItem<Partial<DockSettings>>(SETTINGS_KEY)
+  if (!parsed || typeof parsed !== 'object') return DEFAULT_DOCK_SETTINGS
+  return { ...DEFAULT_DOCK_SETTINGS, ...parsed }
 }
 
 function loadPinned(): PinnedApp[] | null {
-  try {
-    const raw = localStorage.getItem(PINNED_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw)
-    return Array.isArray(parsed) ? (parsed as PinnedApp[]) : null
-  } catch {
-    return null
-  }
+  const parsed = readPersistentItem<unknown>(PINNED_KEY)
+  return Array.isArray(parsed) ? (parsed as PinnedApp[]) : null
 }
 
 export function useDockSettings() {
@@ -46,11 +36,7 @@ export function useDockSettings() {
         .then((list) => {
           if (!active) return
           setPinned(list)
-          try {
-            localStorage.setItem(PINNED_KEY, JSON.stringify(list))
-          } catch {
-            // Ignore storage quota errors
-          }
+          writePersistentItem(PINNED_KEY, list)
         })
         .catch(() => {})
     } else if (existing.length > 0) {
@@ -82,11 +68,7 @@ export function useDockSettings() {
         ).then((updated) => {
           if (!active) return
           setPinned(updated)
-          try {
-            localStorage.setItem(PINNED_KEY, JSON.stringify(updated))
-          } catch {
-            // Ignore
-          }
+          writePersistentItem(PINNED_KEY, updated)
         })
       }, 400)
       return () => {
@@ -100,18 +82,43 @@ export function useDockSettings() {
     }
   }, [])
 
+  useEffect(() => {
+    let active = true
+    const syncAccent = () => {
+      void invoke<{
+        accent: string
+        accentLight: string
+        accentDark: string
+        accentRgb: string
+        accentLightRgb: string
+      }>('get_windows_accent')
+        .then((res) => {
+          if (!active || !res) return
+          const root = document.documentElement.style
+          root.setProperty('--win-accent', res.accent)
+          root.setProperty('--win-accent-light', res.accentLight)
+          root.setProperty('--win-accent-dark', res.accentDark)
+          root.setProperty('--win-accent-rgb', res.accentRgb)
+          root.setProperty('--win-accent-light-rgb', res.accentLightRgb)
+        })
+        .catch(() => {})
+    }
+    syncAccent()
+    const id = window.setInterval(syncAccent, 30_000)
+    return () => {
+      active = false
+      window.clearInterval(id)
+    }
+  }, [])
+
   // Persist settings and sync with CSS + Rust backend
   useEffect(() => {
-    try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings))
-    } catch {
-      // Ignore
-    }
+    writePersistentItem(SETTINGS_KEY, settings)
 
-    const alpha = Math.max(0.42, Math.min(0.95, settings.glassOpacity / 100))
-    const deepAlpha = Math.min(0.97, alpha + 0.08)
-    document.documentElement.style.setProperty('--glass-bg', `rgba(11, 12, 16, ${alpha})`)
-    document.documentElement.style.setProperty('--glass-bg-deep', `rgba(8, 9, 13, ${deepAlpha})`)
+    const alpha = Math.max(0.65, Math.min(0.96, (settings.glassOpacity + 12) / 100))
+    const deepAlpha = Math.min(0.98, alpha + 0.04)
+    document.documentElement.style.setProperty('--glass-bg', `rgba(26, 29, 36, ${alpha})`)
+    document.documentElement.style.setProperty('--glass-bg-deep', `rgba(22, 25, 31, ${deepAlpha})`)
 
     void invoke('set_smart_auto_hide', { enabled: settings.smartAutoHide }).catch(() => {})
     void invoke('set_auto_hide_fullscreen', { enabled: settings.autoHideFullscreen }).catch(() => {})
@@ -147,11 +154,7 @@ export function useDockSettings() {
   const savePinned = useCallback((updater: (prev: PinnedApp[]) => PinnedApp[]) => {
     setPinned((prev) => {
       const next = updater(prev)
-      try {
-        localStorage.setItem(PINNED_KEY, JSON.stringify(next))
-      } catch {
-        // Ignore
-      }
+      writePersistentItem(PINNED_KEY, next)
       return next
     })
   }, [])
