@@ -1,0 +1,62 @@
+name: Release Horizon (Tauri)
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows-tauri:
+    name: Build & Release Zenith + Harbor (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: |
+            zenith/package-lock.json
+            harbor/package-lock.json
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            zenith/src-tauri
+            harbor/src-tauri
+
+      - name: Build Zenith (NSIS + MSI)
+        working-directory: zenith
+        run: |
+          npm ci
+          npx tauri build --bundles nsis,msi
+
+      - name: Build Harbor (NSIS + MSI)
+        working-directory: harbor
+        run: |
+          npm ci
+          npx tauri build --bundles nsis,msi
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            zenith/src-tauri/target/release/bundle/nsis/*.exe
+            zenith/src-tauri/target/release/bundle/msi/*.msi
+            harbor/src-tauri/target/release/bundle/nsis/*.exe
+            harbor/src-tauri/target/release/bundle/msi/*.msi
+            install-horizon.ps1

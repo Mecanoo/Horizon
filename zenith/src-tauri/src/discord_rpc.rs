@@ -114,17 +114,23 @@ struct OAuthTokenResponse {
 #[derive(Debug, Clone, Serialize)]
 pub struct DiscordAuthResult {
     pub username: String,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
+    pub has_client_secret: bool,
+    pub has_tokens: bool,
 }
 
 #[tauri::command]
 pub async fn connect_discord_rpc(
     client_id: String,
-    client_secret: String,
+    client_secret: Option<String>,
 ) -> Result<DiscordAuthResult, String> {
     let cid = client_id.trim().to_string();
-    let secret = client_secret.trim().to_string();
+    let existing = crate::secrets::load_discord_secrets();
+    let secret = client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(existing.client_secret);
     if cid.is_empty() || secret.is_empty() {
         return Err("Introduce tu Client ID y Client Secret de Discord.".to_string());
     }
@@ -223,10 +229,16 @@ pub async fn connect_discord_rpc(
     .await
     .map_err(|e| e.to_string())??;
 
-    Ok(DiscordAuthResult {
-        username,
+    crate::secrets::save_discord_secrets(&crate::secrets::DiscordSecrets {
+        client_secret: secret,
         access_token,
         refresh_token,
+    })?;
+
+    Ok(DiscordAuthResult {
+        username,
+        has_client_secret: true,
+        has_tokens: true,
     })
 }
 
@@ -255,19 +267,20 @@ fn try_ipc_authenticate(cid: &str, token: &str) -> Result<String, String> {
     Ok(user)
 }
 
-/// Silently reconnects to Discord Desktop using a previously saved access_token (no popup).
+/// Silently reconnects to Discord Desktop using tokens stored in the Windows DPAPI vault (no popup).
 /// If the access_token expired and a refresh_token + client_secret are available, refreshes it automatically.
 #[tauri::command]
-pub async fn reconnect_discord_rpc(
-    client_id: String,
-    client_secret: Option<String>,
-    access_token: String,
-    refresh_token: Option<String>,
-) -> Result<DiscordAuthResult, String> {
+pub async fn reconnect_discord_rpc(client_id: String) -> Result<DiscordAuthResult, String> {
     let cid = client_id.trim().to_string();
-    let token = access_token.trim().to_string();
-    let secret = client_secret.unwrap_or_default().trim().to_string();
-    let rtoken = refresh_token.unwrap_or_default().trim().to_string();
+    let mut saved = crate::secrets::load_discord_secrets();
+    let token = saved.access_token.trim().to_string();
+    let secret = saved.client_secret.trim().to_string();
+    let rtoken = saved
+        .refresh_token
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_string();
 
     if cid.is_empty() || (token.is_empty() && rtoken.is_empty()) {
         return Err("Faltan credenciales guardadas".to_string());
@@ -285,8 +298,8 @@ pub async fn reconnect_discord_rpc(
             Ok(username) => {
                 return Ok(DiscordAuthResult {
                     username,
-                    access_token: token,
-                    refresh_token: if rtoken.is_empty() { None } else { Some(rtoken) },
+                    has_client_secret: !secret.is_empty(),
+                    has_tokens: true,
                 });
             }
             Err(err) => {
@@ -342,10 +355,14 @@ pub async fn reconnect_discord_rpc(
         .await
         .map_err(|e| e.to_string())??;
 
+    saved.access_token = new_access;
+    saved.refresh_token = new_refresh;
+    crate::secrets::save_discord_secrets(&saved)?;
+
     Ok(DiscordAuthResult {
         username,
-        access_token: new_access,
-        refresh_token: new_refresh,
+        has_client_secret: !secret.is_empty(),
+        has_tokens: true,
     })
 }
 
@@ -354,6 +371,7 @@ pub fn disconnect_discord_rpc() {
     if let Ok(mut guard) = RPC_CLIENT.lock() {
         *guard = None;
     }
+    let _ = crate::secrets::clear_discord_tokens();
 }
 
 #[tauri::command]

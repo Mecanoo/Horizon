@@ -55,9 +55,6 @@ export interface AppSettings {
   enabledWidgets: Record<WidgetId, boolean>
   discordRpcEnabled: boolean
   discordClientId: string
-  discordClientSecret: string
-  discordAccessToken: string
-  discordRefreshToken: string
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -98,27 +95,79 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   discordRpcEnabled: false,
   discordClientId: '',
-  discordClientSecret: '',
-  discordAccessToken: '',
-  discordRefreshToken: '',
 }
 
 const STORAGE_KEY = 'freenusa_settings_v1'
 
+type LegacyDiscordSecrets = {
+  discordClientSecret?: unknown
+  discordAccessToken?: unknown
+  discordRefreshToken?: unknown
+}
+
+function stripLegacyDiscordSecrets(parsed: Partial<AppSettings> & LegacyDiscordSecrets): {
+  clean: Partial<AppSettings>
+  legacy: { clientSecret?: string; accessToken?: string; refreshToken?: string } | null
+} {
+  const {
+    discordClientSecret,
+    discordAccessToken,
+    discordRefreshToken,
+    ...clean
+  } = parsed
+
+  const hasAnyKey =
+    'discordClientSecret' in parsed ||
+    'discordAccessToken' in parsed ||
+    'discordRefreshToken' in parsed
+
+  if (!hasAnyKey) {
+    return { clean, legacy: null }
+  }
+
+  const cs = typeof discordClientSecret === 'string' ? discordClientSecret.trim() : ''
+  const at = typeof discordAccessToken === 'string' ? discordAccessToken.trim() : ''
+  const rt = typeof discordRefreshToken === 'string' ? discordRefreshToken.trim() : ''
+
+  return {
+    clean,
+    legacy:
+      cs || at || rt
+        ? {
+            clientSecret: cs || undefined,
+            accessToken: at || undefined,
+            refreshToken: rt || undefined,
+          }
+        : {},
+  }
+}
+
 export function useSettings() {
   const [settings, setSettings] = useState<AppSettings>(() => {
-    const parsed = readPersistentItem<Partial<AppSettings>>(STORAGE_KEY)
+    const parsed = readPersistentItem<Partial<AppSettings> & LegacyDiscordSecrets>(STORAGE_KEY)
     if (!parsed || typeof parsed !== 'object') return DEFAULT_SETTINGS
+    const { clean, legacy } = stripLegacyDiscordSecrets(parsed)
     const mergedWidgets: Record<WidgetId, boolean> = {
       ...DEFAULT_SETTINGS.enabledWidgets,
-      ...(parsed.enabledWidgets && typeof parsed.enabledWidgets === 'object'
-        ? parsed.enabledWidgets
+      ...(clean.enabledWidgets && typeof clean.enabledWidgets === 'object'
+        ? clean.enabledWidgets
         : {}),
     }
     if (!Object.values(mergedWidgets).some(Boolean)) {
       mergedWidgets.clock = true
     }
-    return { ...DEFAULT_SETTINGS, ...parsed, enabledWidgets: mergedWidgets }
+    const sanitized: AppSettings = { ...DEFAULT_SETTINGS, ...clean, enabledWidgets: mergedWidgets }
+    if (legacy) {
+      if (legacy.clientSecret || legacy.accessToken || legacy.refreshToken) {
+        void invoke('migrate_legacy_discord_secrets', {
+          clientSecret: legacy.clientSecret ?? null,
+          accessToken: legacy.accessToken ?? null,
+          refreshToken: legacy.refreshToken ?? null,
+        }).catch(() => {})
+      }
+      writePersistentItem(STORAGE_KEY, sanitized)
+    }
+    return sanitized
   })
 
   useEffect(() => {
