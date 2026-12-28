@@ -116,6 +116,6 @@ export const DEFAULT_DOCK_SETTINGS: DockSettings = {
   showVolumeControl: true,
   showDndControl: true,
   showPhoneLink: true,
-  quickKillEnabled: true,
+  quickKillEnabled: false,
   quickKillButton: 1,
 }

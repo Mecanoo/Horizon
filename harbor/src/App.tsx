@@ -670,6 +670,10 @@ export function App() {
     void invoke('focus_window', { hwnd: nextWin.hwnd }).catch(() => {})
   }
 
+  const handleCaptureGuard = useCallback((capturing: boolean) => {
+    captureGuardRef.current = capturing
+  }, [])
+
   const handleDockItemQuickKill = (
     e: React.MouseEvent<HTMLButtonElement>,
     entry: DockEntry,
@@ -957,9 +961,7 @@ export function App() {
                           onPinApp={(app: PinnedApp) => pinApp(app)}
                           onUnpinApp={unpinApp}
                           onClose={closeActivePanel}
-                          onCaptureGuard={(c) => {
-                            captureGuardRef.current = c
-                          }}
+                          onCaptureGuard={handleCaptureGuard}
                         />
                       )}
 
@@ -974,9 +976,7 @@ export function App() {
                           onReset={resetSettings}
                           onReimportPinned={() => void reimportWindowsPinned()}
                           onClose={closeActivePanel}
-                          onCaptureGuard={(c) => {
-                            captureGuardRef.current = c
-                          }}
+                          onCaptureGuard={handleCaptureGuard}
                         />
                       )}
 

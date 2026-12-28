@@ -35,21 +35,19 @@ interface Props {
 }
 
 async function fileToIconDataUrl(file: File): Promise<string | null> {
-  if (file.type === 'image/svg+xml' && file.size <= 64 * 1024) {
-    return await new Promise((resolve) => {
+  try {
+    const rawDataUrl = await new Promise<string | null>((resolve) => {
       const reader = new FileReader()
       reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null)
       reader.onerror = () => resolve(null)
       reader.readAsDataURL(file)
     })
-  }
-  const objectUrl = URL.createObjectURL(file)
-  try {
+    if (!rawDataUrl) return null
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image()
       el.onload = () => resolve(el)
       el.onerror = () => reject(new Error('invalid image'))
-      el.src = objectUrl
+      el.src = rawDataUrl
     })
     const size = 128
     const canvas = document.createElement('canvas')
@@ -64,8 +62,6 @@ async function fileToIconDataUrl(file: File): Promise<string | null> {
     return canvas.toDataURL('image/png')
   } catch {
     return null
-  } finally {
-    URL.revokeObjectURL(objectUrl)
   }
 }
 
@@ -129,17 +125,19 @@ export function SettingsPanel({
   const [capturingKillBtn, setCapturingKillBtn] = useState(false)
   const [targetAppId, setTargetAppId] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement | null>(null)
+  const onCaptureGuardRef = useRef(onCaptureGuard)
+  onCaptureGuardRef.current = onCaptureGuard
 
   useEffect(() => {
     const handleFocusBack = () => {
-      window.setTimeout(() => onCaptureGuard?.(false), 180)
+      window.setTimeout(() => onCaptureGuardRef.current?.(false), 180)
     }
     window.addEventListener('focus', handleFocusBack)
     return () => {
       window.removeEventListener('focus', handleFocusBack)
-      onCaptureGuard?.(false)
+      onCaptureGuardRef.current?.(false)
     }
-  }, [onCaptureGuard])
+  }, [])
 
   const openIconPicker = (appId: string) => {
     setTargetAppId(appId)
@@ -534,7 +532,7 @@ export function SettingsPanel({
                         </div>
                         <div className="font-mono-chip text-[10px] text-white/55">
                           {capturingKillBtn
-                            ? 'Pulsa ahora el botón del ratón (rueda, lateral...)'
+                            ? 'Pulsa ahora la rueda o un botón lateral (1, 3, 4)'
                             : formatMouseButtonLabel(settings.quickKillButton)}
                         </div>
                       </div>
@@ -554,7 +552,7 @@ export function SettingsPanel({
                           onClick={() => setCapturingKillBtn((v) => !v)}
                           onMouseDown={(e) => {
                             if (!capturingKillBtn) return
-                            if (e.button === 0) return
+                            if (e.button === 0 || e.button === 2) return
                             e.preventDefault()
                             e.stopPropagation()
                             onUpdate('quickKillButton', e.button)
@@ -562,6 +560,7 @@ export function SettingsPanel({
                           }}
                           onAuxClick={(e) => {
                             if (!capturingKillBtn) return
+                            if (e.button === 0 || e.button === 2) return
                             e.preventDefault()
                             e.stopPropagation()
                             onUpdate('quickKillButton', e.button)
@@ -571,8 +570,6 @@ export function SettingsPanel({
                             if (!capturingKillBtn) return
                             e.preventDefault()
                             e.stopPropagation()
-                            onUpdate('quickKillButton', 2)
-                            setCapturingKillBtn(false)
                           }}
                           className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
                             capturingKillBtn
